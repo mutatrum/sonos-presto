@@ -399,11 +399,10 @@ def main():
                                                 failed_art_uri = None
                                             else:
                                                 failed_art_uri = image_uri
-                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
+                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
                                         else:
-                                            display.show_text("Art Fail")
                                             failed_art_uri = image_uri
-                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
                                     else:
                                         jpeg_data = art_cache.get(image_uri)
                                         if jpeg_data is not None:

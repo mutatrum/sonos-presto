@@ -76,11 +76,14 @@ def box_downsample_rgb565(src_obj, dst_rgb_obj, w_src: int, h_src: int, w_dst: i
             out_idx += 3
 
 
-def is_progressive_jpeg(data):
-    """Checks if JPEG data uses progressive encoding (SOF2 = 0xFFC2)."""
+def inspect_jpeg_header(data):
+    """
+    Scans JPEG markers and returns (is_progressive, width, height).
+    Avoids allocating a separate jpegdec.JPEG instance just to read dimensions.
+    """
     n = len(data)
     if n < 2 or data[0] != 0xFF or data[1] != 0xD8:
-        return False
+        return False, 0, 0
 
     i = 2
     while i < n - 1:
@@ -94,10 +97,8 @@ def is_progressive_jpeg(data):
         marker = data[i]
         i += 1
 
-        if marker == 0xC2:
-            return True
-        if marker == 0xC0 or marker == 0xDA or marker == 0xD9:
-            return False
+        if marker == 0xDA or marker == 0xD9:
+            break
 
         # Standalone markers without a length field
         if marker == 0x00 or marker == 0x01 or (0xD0 <= marker <= 0xD8):
@@ -107,11 +108,25 @@ def is_progressive_jpeg(data):
             break
         length = (data[i] << 8) | data[i + 1]
         if length < 2:
-            # Guard against malformed zero-length segments causing infinite loops
             break
+
+        # SOF2 = Progressive (0xC2), SOF0/SOF1 = Baseline/Extended (0xC0/0xC1)
+        if marker in (0xC0, 0xC1, 0xC2):
+            w = 0
+            h = 0
+            if i + 7 <= n:
+                h = (data[i + 3] << 8) | data[i + 4]
+                w = (data[i + 5] << 8) | data[i + 6]
+            return (marker == 0xC2), w, h
+
         i += length
 
-    return False
+    return False, 0, 0
+
+
+def is_progressive_jpeg(data):
+    """Checks if JPEG data uses progressive encoding (SOF2 = 0xFFC2)."""
+    return inspect_jpeg_header(data)[0]
 
 
 class _PrestoDisplayManager:
@@ -276,7 +291,6 @@ class _CosmicDisplayManager:
         self.width, self.height = 32, 32
 
         self.cu.set_brightness(self.brightness)
-        self.jpeg = jpegdec.JPEG(self.display)
 
         self.black = self.display.create_pen(0, 0, 0)
         self.white = self.display.create_pen(255, 255, 255)
@@ -323,11 +337,8 @@ class _CosmicDisplayManager:
         self.display.text(text, 1, 1 + y_offset, self.width - 2, 1)
         self.cu.update(self.display)
 
-    def _decode_and_blit_jpeg(self, open_fn):
+    def _decode_and_blit_jpeg(self, open_fn, w, h):
         try:
-            open_fn(self.jpeg)
-            w = self.jpeg.get_width()
-            h = self.jpeg.get_height()
             if w <= 0 or h <= 0:
                 print(f"Invalid JPEG dimensions: {w}x{h}")
                 return False
@@ -346,8 +357,8 @@ class _CosmicDisplayManager:
                 scale_flag = jpegdec.JPEG_SCALE_FULL
                 div = 1
 
-            sw = max(1, w // div)
-            sh = max(1, h // div)
+            sw = max(1, (w + div - 1) // div)
+            sh = max(1, (h + div - 1) // div)
 
             gc.collect()
             buf = bytearray(sw * sh * 2)
@@ -377,7 +388,7 @@ class _CosmicDisplayManager:
             return True
         except Exception as e:
             print(f"Error displaying image: {e}")
-            self.show_text("Err")
+            gc.collect()
             return False
 
     def show_album_art(self, jpg_data):
@@ -385,24 +396,28 @@ class _CosmicDisplayManager:
             self.clear()
             return False
 
-        if is_progressive_jpeg(jpg_data):
+        is_prog, w, h = inspect_jpeg_header(jpg_data)
+        if is_prog:
             print("Skipping: Progressive JPEG unsupported.")
             return True
 
-        return self._decode_and_blit_jpeg(lambda j: j.open_RAM(jpg_data))
+        return self._decode_and_blit_jpeg(lambda j: j.open_RAM(jpg_data), w, h)
 
     def show_album_art_file(self, path):
         try:
             with open(path, "rb") as f:
                 header = f.read(4096)
-            if is_progressive_jpeg(header):
+            is_prog, w, h = inspect_jpeg_header(header)
+            del header
+            gc.collect()
+            if is_prog:
                 print("Skipping: Progressive JPEG unsupported.")
                 return True
         except Exception as e:
             print(f"Art file check error: {e}")
             return False
 
-        return self._decode_and_blit_jpeg(lambda j: j.open_file(path))
+        return self._decode_and_blit_jpeg(lambda j: j.open_file(path), w, h)
 
 
 DisplayManager = _PrestoDisplayManager if PLATFORM == "presto" else _CosmicDisplayManager
