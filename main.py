@@ -147,6 +147,18 @@ def subscribe_push(coordinator, local_ip, event_listener):
     return None, None
 
 
+def recover_wifi_and_push(display, active_coordinator, event_listener, display_is_on):
+    """Reconnects Wi-Fi and re-establishes UPnP GENA subscription."""
+    print("WiFi disconnected mid-loop. Reconnecting...")
+    event_listener.close()
+    if display_is_on:
+        display.turn_off()
+    local_ip = ensure_wifi(display, show_status=True)
+    sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+    sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
+    return local_ip, sub_sid, sub_renew_at, sub_retry_at
+
+
 def main():
     display = display_manager.DisplayManager()
     Action = _get_action_class(display.platform)
@@ -294,11 +306,13 @@ def main():
                         elif action == Action.VOLUME_DOWN:
                             target_sonos.set_relative_volume(-2)
                         elif action == Action.BRIGHT_UP:
-                            current_brightness = min(1.0, current_brightness + 0.1)
-                            display.set_brightness(current_brightness)
+                            step = 0.05 if display.platform == "cosmic" else 0.1
+                            display.adjust_brightness(step)
+                            current_brightness = display.brightness
                         elif action == Action.BRIGHT_DOWN:
-                            current_brightness = max(0.1, current_brightness - 0.1)
-                            display.set_brightness(current_brightness)
+                            step = 0.05 if display.platform == "cosmic" else 0.1
+                            display.adjust_brightness(-step)
+                            current_brightness = display.brightness
 
                 # --- 2. Sonos Polling (Push-triggered or Fallback Interval) ---
                 if force_poll or time.ticks_diff(now, next_sonos_poll) >= 0:
@@ -307,17 +321,11 @@ def main():
                     next_sonos_poll = time.ticks_add(now, sonos_poll_interval)
 
                     if not network_manager.is_connected():
-                        print("WiFi disconnected mid-loop. Reconnecting...")
-                        event_listener.close()
-                        sub_sid = None
-                        sub_renew_at = None
-                        if display_is_on:
-                            display.turn_off()
-                            display_is_on = False
-                        local_ip = ensure_wifi(display, show_status=True)
-                        sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                        local_ip, sub_sid, sub_renew_at, sub_retry_at = recover_wifi_and_push(
+                            display, active_coordinator, event_listener, display_is_on
+                        )
+                        display_is_on = False
                         sub_coord = active_coordinator
-                        sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
                         last_art_uri = None
                         force_poll = True
                         continue
@@ -377,41 +385,61 @@ def main():
 
                             if image_uri and "x-rincon:" not in image_uri:
                                 if image_uri != last_art_uri and image_uri != failed_art_uri:
-                                    jpeg_data = art_cache.get(image_uri)
-                                    if jpeg_data is not None:
-                                        print(f"Art Cache Hit: {image_uri}")
-                                        from_cache = True
-                                    else:
-                                        print(f"New Art Detected: {image_uri}")
-                                        jpeg_data = active_coordinator.get_album_art_jpeg(
+                                    if display.stream_art_to_file:
+                                        print(f"New Art Detected (file stream): {image_uri}")
+                                        art_path = "/art.jpg"
+                                        if active_coordinator.download_album_art_to_file(
                                             image_uri,
+                                            art_path,
                                             max_bytes=display.art_max_bytes,
-                                        )
-                                        from_cache = False
-
-                                    if jpeg_data:
-                                        ok = display.show_album_art(jpeg_data)
-                                        if ok:
-                                            last_art_uri = image_uri
-                                            failed_art_uri = None
-                                            if not from_cache and display.art_cache_size > 0:
-                                                art_cache[image_uri] = jpeg_data
-                                                art_cache_order.append(image_uri)
-                                                while len(art_cache_order) > display.art_cache_size:
-                                                    oldest = art_cache_order.pop(0)
-                                                    art_cache.pop(oldest, None)
+                                        ):
+                                            ok = display.show_album_art_file(art_path)
+                                            if ok:
+                                                last_art_uri = image_uri
+                                                failed_art_uri = None
+                                            else:
+                                                failed_art_uri = image_uri
+                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
                                         else:
-                                            if from_cache:
-                                                art_cache.pop(image_uri, None)
+                                            display.show_text("Art Fail")
                                             failed_art_uri = image_uri
                                             failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
-                                        if not from_cache and display.art_cache_size == 0:
-                                            del jpeg_data
-                                        gc.collect()
                                     else:
-                                        display.show_text("Art Fetch Fail")
-                                        failed_art_uri = image_uri
-                                        failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
+                                        jpeg_data = art_cache.get(image_uri)
+                                        if jpeg_data is not None:
+                                            print(f"Art Cache Hit: {image_uri}")
+                                            from_cache = True
+                                        else:
+                                            print(f"New Art Detected: {image_uri}")
+                                            jpeg_data = active_coordinator.get_album_art_jpeg(
+                                                image_uri,
+                                                max_bytes=display.art_max_bytes,
+                                            )
+                                            from_cache = False
+
+                                        if jpeg_data:
+                                            ok = display.show_album_art(jpeg_data)
+                                            if ok:
+                                                last_art_uri = image_uri
+                                                failed_art_uri = None
+                                                if not from_cache and display.art_cache_size > 0:
+                                                    art_cache[image_uri] = jpeg_data
+                                                    art_cache_order.append(image_uri)
+                                                    while len(art_cache_order) > display.art_cache_size:
+                                                        oldest = art_cache_order.pop(0)
+                                                        art_cache.pop(oldest, None)
+                                            else:
+                                                if from_cache:
+                                                    art_cache.pop(image_uri, None)
+                                                failed_art_uri = image_uri
+                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
+                                            if not from_cache and display.art_cache_size == 0:
+                                                del jpeg_data
+                                            gc.collect()
+                                        else:
+                                            display.show_text("Art Fetch Fail")
+                                            failed_art_uri = image_uri
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
                             else:
                                 stream_text = pos_info.get("stream_content")
                                 title_text = pos_info.get("title")
@@ -449,16 +477,11 @@ def main():
                 print(f"Loop Error: {e}")
                 gc.collect()
                 if not network_manager.is_connected():
-                    event_listener.close()
-                    sub_sid = None
-                    sub_renew_at = None
-                    if display_is_on:
-                        display.turn_off()
-                        display_is_on = False
-                    local_ip = ensure_wifi(display, show_status=True)
-                    sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                    local_ip, sub_sid, sub_renew_at, sub_retry_at = recover_wifi_and_push(
+                        display, active_coordinator, event_listener, display_is_on
+                    )
+                    display_is_on = False
                     sub_coord = active_coordinator
-                    sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
                     last_art_uri = None
                     force_poll = True
 

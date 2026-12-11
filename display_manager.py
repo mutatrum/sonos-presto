@@ -40,6 +40,42 @@ def scale_blit_viper(src_obj, dst_obj, w_src: int, h_src: int, w_dst: int, h_dst
         y_acc += y_ratio
 
 
+@micropython.viper
+def box_downsample_rgb565(src_obj, dst_rgb_obj, w_src: int, h_src: int, w_dst: int, h_dst: int):
+    """Area-averages an RGB565 (big-endian) source buffer into an RGB888 destination bytearray."""
+    src = ptr8(src_obj)
+    dst = ptr8(dst_rgb_obj)
+    out_idx = 0
+    for y in range(h_dst):
+        sy0 = (y * h_src) // h_dst
+        sy1 = ((y + 1) * h_src) // h_dst
+        if sy1 <= sy0:
+            sy1 = sy0 + 1
+        for x in range(w_dst):
+            sx0 = (x * w_src) // w_dst
+            sx1 = ((x + 1) * w_src) // w_dst
+            if sx1 <= sx0:
+                sx1 = sx0 + 1
+            r_sum = 0
+            g_sum = 0
+            b_sum = 0
+            cnt = 0
+            for sy in range(sy0, sy1):
+                row_off = sy * w_src
+                for sx in range(sx0, sx1):
+                    idx = (row_off + sx) << 1
+                    hi = src[idx]
+                    lo = src[idx + 1]
+                    r_sum += hi & 0xF8
+                    g_sum += ((hi & 0x07) << 5) | ((lo & 0xE0) >> 3)
+                    b_sum += (lo & 0x1F) << 3
+                    cnt += 1
+            dst[out_idx] = r_sum // cnt
+            dst[out_idx + 1] = g_sum // cnt
+            dst[out_idx + 2] = b_sum // cnt
+            out_idx += 3
+
+
 def is_progressive_jpeg(data):
     """Checks if JPEG data uses progressive encoding (SOF2 = 0xFFC2)."""
     n = len(data)
@@ -83,6 +119,7 @@ class _PrestoDisplayManager:
         self.platform = "presto"
         self.art_max_bytes = 524288
         self.art_cache_size = 4
+        self.stream_art_to_file = False
         self.brightness = 1.0
         self._is_on = True
 
@@ -98,7 +135,6 @@ class _PrestoDisplayManager:
 
         self.black = self.display.create_pen(0, 0, 0)
         self.white = self.display.create_pen(255, 255, 255)
-        self.accent = self.display.create_pen(255, 0, 128)
 
         self.clear()
         self.presto.set_backlight(self.brightness)
@@ -121,8 +157,6 @@ class _PrestoDisplayManager:
         self.brightness = value
         if self._is_on:
             self.presto.set_backlight(value)
-
-    set_backlight = set_brightness
 
     def adjust_brightness(self, delta):
         new_val = max(0.1, min(1.0, self.brightness + delta))
@@ -231,9 +265,10 @@ class _PrestoDisplayManager:
 class _CosmicDisplayManager:
     def __init__(self):
         self.platform = "cosmic"
-        self.art_max_bytes = 98304
+        self.art_max_bytes = 262144
         self.art_cache_size = 0
-        self.brightness = 0.5
+        self.stream_art_to_file = True
+        self.brightness = 0.3
         self._is_on = True
 
         self.cu = CosmicUnicorn()
@@ -245,7 +280,6 @@ class _CosmicDisplayManager:
 
         self.black = self.display.create_pen(0, 0, 0)
         self.white = self.display.create_pen(255, 255, 255)
-        self.accent = self.display.create_pen(255, 0, 128)
 
         self.clear()
 
@@ -262,11 +296,10 @@ class _CosmicDisplayManager:
         self.brightness = max(0.0, min(1.0, value))
         if self._is_on:
             self.cu.set_brightness(self.brightness)
-
-    set_backlight = set_brightness
+            self.cu.update(self.display)
 
     def adjust_brightness(self, delta):
-        new_val = max(0.1, min(1.0, self.brightness + delta))
+        new_val = max(0.05, min(1.0, self.brightness + delta))
         self.set_brightness(new_val)
 
     def turn_off(self):
@@ -279,35 +312,26 @@ class _CosmicDisplayManager:
         if value is not None:
             self.brightness = max(0.0, min(1.0, value))
         self.cu.set_brightness(self.brightness)
+        self.cu.update(self.display)
 
     def show_text(self, text, scale=None, y_offset=0):
         self.display.set_pen(self.black)
         self.display.clear()
 
         self.display.set_pen(self.white)
-        self.display.set_font("bitmap8")
-        first_line = text.split("\n")[0]
-        self.display.text(first_line, 0, 12 + y_offset, scale=1)
+        self.display.set_font("bitmap6")
+        self.display.text(text, 1, 1 + y_offset, self.width - 2, 1)
         self.cu.update(self.display)
 
-    def show_album_art(self, jpg_data):
-        if not jpg_data:
-            self.clear()
-            return False
-
-        if is_progressive_jpeg(jpg_data):
-            print("Skipping: Progressive JPEG unsupported.")
-            return True
-
+    def _decode_and_blit_jpeg(self, open_fn):
         try:
-            self.jpeg.open_RAM(jpg_data)
+            open_fn(self.jpeg)
             w = self.jpeg.get_width()
             h = self.jpeg.get_height()
             if w <= 0 or h <= 0:
                 print(f"Invalid JPEG dimensions: {w}x{h}")
                 return False
 
-            # Pick a jpegdec downscale factor so the RGB565 buffer fits comfortably in RP2040 RAM
             max_dim = max(w, h)
             if max_dim >= 256:
                 scale_flag = jpegdec.JPEG_SCALE_EIGHTH
@@ -329,25 +353,23 @@ class _CosmicDisplayManager:
             buf = bytearray(sw * sh * 2)
             src_gfx = PicoGraphics(width=sw, height=sh, pen_type=PEN_RGB565, buffer=buf)
             j_src = jpegdec.JPEG(src_gfx)
-            j_src.open_RAM(jpg_data)
+            open_fn(j_src)
             j_src.decode(0, 0, scale_flag)
 
-            # Nearest-neighbor sample from RGB565 (big-endian in PicoGraphics) into Cosmic Unicorn
+            dst_rgb = bytearray(self.width * self.height * 3)
+            box_downsample_rgb565(buf, dst_rgb, sw, sh, self.width, self.height)
+
+            out_idx = 0
             for y in range(self.height):
-                sy = (y * sh) // self.height
-                row_off = sy * sw
                 for x in range(self.width):
-                    sx = (x * sw) // self.width
-                    idx = (row_off + sx) * 2
-                    hi = buf[idx]
-                    lo = buf[idx + 1]
-                    r = hi & 0xF8
-                    g = ((hi & 0x07) << 5) | ((lo & 0xE0) >> 3)
-                    b = (lo & 0x1F) << 3
-                    self.display.set_pen(self.display.create_pen(r, g, b))
+                    self.display.set_pen(
+                        self.display.create_pen(dst_rgb[out_idx], dst_rgb[out_idx + 1], dst_rgb[out_idx + 2])
+                    )
                     self.display.pixel(x, y)
+                    out_idx += 3
 
             self.cu.update(self.display)
+            del dst_rgb
             del j_src
             del src_gfx
             del buf
@@ -357,6 +379,30 @@ class _CosmicDisplayManager:
             print(f"Error displaying image: {e}")
             self.show_text("Err")
             return False
+
+    def show_album_art(self, jpg_data):
+        if not jpg_data:
+            self.clear()
+            return False
+
+        if is_progressive_jpeg(jpg_data):
+            print("Skipping: Progressive JPEG unsupported.")
+            return True
+
+        return self._decode_and_blit_jpeg(lambda j: j.open_RAM(jpg_data))
+
+    def show_album_art_file(self, path):
+        try:
+            with open(path, "rb") as f:
+                header = f.read(4096)
+            if is_progressive_jpeg(header):
+                print("Skipping: Progressive JPEG unsupported.")
+                return True
+        except Exception as e:
+            print(f"Art file check error: {e}")
+            return False
+
+        return self._decode_and_blit_jpeg(lambda j: j.open_file(path))
 
 
 DisplayManager = _PrestoDisplayManager if PLATFORM == "presto" else _CosmicDisplayManager

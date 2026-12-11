@@ -86,7 +86,7 @@ def _parse_url(url):
     return proto, host, port, path
 
 
-def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=524288, max_redirects=3):
+def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=524288, max_redirects=3, dest_path=None):
     current_url = url
     for _ in range(max_redirects + 1):
         proto, host, port, path = _parse_url(current_url)
@@ -115,10 +115,7 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                     s.write(b"%s: %s\r\n" % (k.encode(), v.encode()))
 
             if data is not None:
-                if isinstance(data, str):
-                    data_bytes = data.encode()
-                else:
-                    data_bytes = data
+                data_bytes = data.encode() if isinstance(data, str) else data
                 s.write(b"Content-Length: %d\r\n" % len(data_bytes))
             else:
                 data_bytes = None
@@ -160,6 +157,9 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                     current_url = f"{proto}//{host_header}/{location}"
                 continue
 
+            if dest_path is not None and status != 200:
+                return Response(status, b"", headers_resp)
+
             chunked = "chunked" in headers_resp.get("transfer-encoding", "").lower()
             content_length = -1
             if "content-length" in headers_resp:
@@ -171,6 +171,55 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
             if content_length > max_bytes:
                 raise MemoryError(f"Response too large: {content_length} > {max_bytes}")
 
+            if dest_path is not None:
+                written = 0
+                with open(dest_path, "wb") as f:
+                    if chunked:
+                        while True:
+                            line = s.readline()
+                            if not line:
+                                raise OSError("Unexpected EOF in chunked stream")
+                            line_str = line.strip()
+                            if not line_str:
+                                continue
+                            semi = line_str.find(b";")
+                            if semi != -1:
+                                line_str = line_str[:semi]
+                            chunk_size = int(line_str, 16)
+                            if chunk_size == 0:
+                                s.readline()
+                                break
+                            if written + chunk_size > max_bytes:
+                                raise MemoryError("Chunked response exceeds max_bytes")
+                            remaining = chunk_size
+                            while remaining > 0:
+                                chunk = s.read(min(remaining, 2048))
+                                if not chunk:
+                                    raise OSError("Truncated HTTP chunk")
+                                f.write(chunk)
+                                written += len(chunk)
+                                remaining -= len(chunk)
+                            s.readline()
+                    elif content_length >= 0:
+                        remaining = content_length
+                        while remaining > 0:
+                            chunk = s.read(min(remaining, 2048))
+                            if not chunk:
+                                raise OSError("Truncated HTTP body")
+                            f.write(chunk)
+                            written += len(chunk)
+                            remaining -= len(chunk)
+                    else:
+                        while True:
+                            chunk = s.read(2048)
+                            if not chunk:
+                                break
+                            if written + len(chunk) > max_bytes:
+                                raise MemoryError("HTTP response exceeds max_bytes")
+                            f.write(chunk)
+                            written += len(chunk)
+                return Response(status, b"" if written == 0 else b"OK", headers_resp)
+
             buf = bytearray()
             if chunked:
                 while True:
@@ -180,7 +229,6 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                     line_str = line.strip()
                     if not line_str:
                         continue
-                    # Strip optional chunk extensions (;key=val)
                     semi = line_str.find(b";")
                     if semi != -1:
                         line_str = line_str[:semi]
@@ -192,7 +240,7 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                         raise MemoryError("Chunked response exceeds max_bytes")
                     remaining = chunk_size
                     while remaining > 0:
-                        chunk = s.read(min(remaining, 8192))
+                        chunk = s.read(min(remaining, 2048))
                         if not chunk:
                             raise OSError("Truncated HTTP chunk")
                         buf.extend(chunk)
@@ -202,24 +250,32 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                 buf = bytearray(content_length)
                 mv = memoryview(buf)
                 offset = 0
+                has_readinto = hasattr(s, "readinto")
                 while offset < content_length:
-                    chunk = s.read(min(content_length - offset, 8192))
-                    if not chunk:
-                        raise OSError("Truncated HTTP body")
-                    n = len(chunk)
-                    mv[offset : offset + n] = chunk
-                    offset += n
-                return Response(status, bytes(buf), headers_resp)
+                    step = min(content_length - offset, 2048)
+                    if has_readinto:
+                        n = s.readinto(mv[offset : offset + step])
+                        if not n:
+                            raise OSError("Truncated HTTP body")
+                        offset += n
+                    else:
+                        chunk = s.read(step)
+                        if not chunk:
+                            raise OSError("Truncated HTTP body")
+                        n = len(chunk)
+                        mv[offset : offset + n] = chunk
+                        offset += n
+                return Response(status, buf, headers_resp)
             else:
                 while True:
-                    chunk = s.read(8192)
+                    chunk = s.read(2048)
                     if not chunk:
                         break
                     if len(buf) + len(chunk) > max_bytes:
                         raise MemoryError("HTTP response exceeds max_bytes")
                     buf.extend(chunk)
 
-            return Response(status, bytes(buf), headers_resp)
+            return Response(status, buf, headers_resp)
         finally:
             try:
                 s.close()
@@ -227,6 +283,21 @@ def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=52
                 pass
 
     raise ValueError("Too many HTTP redirects")
+
+
+def http_download_to_file(url, dest_path, timeout=8.0, max_bytes=262144, max_redirects=3):
+    """Streams an HTTP/HTTPS GET response directly to a file using a small 2 KB buffer."""
+    resp = http_request(
+        "GET",
+        url,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        max_redirects=max_redirects,
+        dest_path=dest_path,
+    )
+    ok = resp.status_code == 200 and len(resp.content) > 0
+    resp.close()
+    return ok
 
 
 class SonosDevice:
@@ -259,12 +330,6 @@ class SonosDevice:
         except Exception as e:
             print(f"Error getting device info for {self.ip}: {e}")
         return self.room_name, self.udn
-
-    def get_room_name(self):
-        """Legacy helper, now uses get_device_info."""
-        if self.room_name is None:
-            self.get_device_info()
-        return self.room_name
 
     def get_zone_group_topology(self):
         """
@@ -565,6 +630,26 @@ class SonosDevice:
         except Exception as e:
             print(f"Error fetching album art: {e}")
         return None
+
+    def download_album_art_to_file(self, uri, dest_path="/art.jpg", max_bytes=262144):
+        """Streams album art directly to a file to keep peak RAM tiny on RP2040."""
+        if not uri.startswith("http"):
+            if not uri.startswith("/"):
+                uri = "/" + uri
+            url = f"http://{self.ip}:{self.port}{uri}"
+        else:
+            url = uri
+
+        print(f"Streaming Art to {dest_path}: {url}")
+        try:
+            gc.collect()
+            ok = http_download_to_file(url, dest_path, timeout=8.0, max_bytes=max_bytes)
+            gc.collect()
+            return ok
+        except Exception as e:
+            print(f"Error streaming album art: {e}")
+            gc.collect()
+            return False
 
     def subscribe_av_transport(self, callback_url, timeout_sec=1800):
         """Subscribes to AVTransport UPnP GENA push events. Returns (sid, timeout_sec) or (None, 0)."""
