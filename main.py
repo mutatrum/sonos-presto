@@ -1,269 +1,469 @@
+import gc
+import time
+import config
 import network_manager
 import sonos_client
 import display_manager
-import config
-import time
-import machine
 
-def main():
-    # 1. Init Display
-    display = display_manager.DisplayManager()
-    display.show_text("Booting...")
-    
-    # 2. Connect WiFi
+GENA_PORT = 1401
+GENA_TIMEOUT_SEC = 1800
+
+
+def _get_action_class(platform):
+    if platform == "presto":
+        from touch_manager import Action
+        return Action
+    from button_manager import Action
+    return Action
+
+
+def ensure_wifi(display, show_status=True):
+    """Ensures Wi-Fi is connected, retrying indefinitely with backoff and radio reset."""
+    if network_manager.is_connected():
+        return network_manager.get_ip()
+
     retry_count = 0
-    ip = None
-    while ip is None:
-        display.show_text(f"Joining {config.SSID}...")
+    while not network_manager.is_connected():
+        retry_count += 1
+        if show_status:
+            display.turn_on()
+            if retry_count == 1:
+                display.show_text(f"Joining\n{config.SSID}...")
+            else:
+                display.show_text(f"WiFi Retry ({retry_count})\n{config.SSID}...")
         try:
-            ip, rssi = network_manager.connect_wifi()
-            display.show_text(f"Connected!\n{ip}\nRSSI: {rssi}dBm")
-            time.sleep(2)
+            ip, rssi = network_manager.connect_wifi(
+                timeout=30,
+                reset_radio=(retry_count > 1),
+            )
+            if show_status:
+                display.show_text(f"Connected!\n{ip}\nRSSI: {rssi}dBm")
+                time.sleep(1.5)
+            return ip
         except Exception as e:
-            retry_count += 1
-            display.show_text(f"WiFi Fail ({retry_count})\nRetrying...")
             print(f"WiFi Connection Error (Attempt {retry_count}): {e}")
-            time.sleep(5)
-            if retry_count > 10:
-                display.show_text("Fatal: WiFi Fail\nCheck Config/Signal")
-                return
+            wait_s = min(30, 3 * retry_count)
+            if show_status:
+                display.show_text(f"WiFi Fail ({retry_count})\nRetry in {wait_s}s...")
+            time.sleep(wait_s)
+    return network_manager.get_ip()
 
-    while True: # Outer loop for persistent discovery/re-discovery
-        # 3. Discover Sonos
+
+def discover_target_room(display):
+    """Discovers Sonos speakers and returns (target_sonos, udn_map)."""
+    discovery_attempts = 0
+
+    while True:
+        ensure_wifi(display, show_status=True)
+
+        discovery_attempts += 1
+        display.turn_on()
+        display.show_text(f"Searching Sonos...\n(Attempt {discovery_attempts})")
+
+        devices = sonos_client.discover_devices(timeout=3)
+        print(f"Found {len(devices)} Sonos SSDP responders")
+
+        udn_map = {}
         target_sonos = None
-        discovery_attempts = 0
-        udn_map = {} # Map uuid:RINCON_... -> SonosDevice
-        
-        while target_sonos is None:
-            discovery_attempts += 1
-            display.show_text(f"Searching Sonos...\n(Attempt {discovery_attempts})")
-            devices = sonos_client.discover_devices()
-            print(f"Found {len(devices)} devices")
-            
+
+        # Fast path: query ZoneGroupTopology on the first responsive speaker
+        for device in devices:
+            topo = device.get_zone_group_topology()
+            if topo:
+                devices_by_udn, room_to_device, _ = topo
+                udn_map.update(devices_by_udn)
+                print(f"Topology rooms: {list(room_to_device.keys())}")
+                if config.ROOM_NAME in room_to_device:
+                    target_sonos = room_to_device[config.ROOM_NAME]
+                    print(f"Matched '{config.ROOM_NAME}' via topology -> {target_sonos.ip}")
+                break
+
+        # Fallback: inspect individual devices if topology didn't find the target room
+        if target_sonos is None:
             for device in devices:
                 try:
                     name, udn = device.get_device_info()
-                    print(f"Check: {device.ip} -> {name} ({udn})")
+                    print(f"Check: {device.ip} -> {name} ({udn}, inv={device.invisible})")
                     if udn:
                         udn_map[udn] = device
-                        
-                    if name:
-                        display.show_text(f"Found: {name}")
                     if name == config.ROOM_NAME:
-                        target_sonos = device
-                        # Don't break yet, we want to find all UDNs in the network
+                        if target_sonos is None or (target_sonos.invisible and not device.invisible):
+                            target_sonos = device
                 except Exception as e:
                     print(f"Error checking device {device.ip}: {e}")
-            
-            if target_sonos is None:
-                display.show_text("Sonos NotFound\nRetrying...")
-                time.sleep(2)
 
-        # 4. Main Loop
-        from touch_manager import TouchManager, Action
-        tm = TouchManager(display.presto)
-        
+        if target_sonos is not None:
+            display.show_text(f"Linked:\n{config.ROOM_NAME}")
+            time.sleep(1)
+            return target_sonos, udn_map
+
+        display.show_text(f"Room Not Found:\n{config.ROOM_NAME}\nRetrying...")
+        time.sleep(2)
+
+
+def resolve_coordinator(target_sonos, udn_map):
+    """
+    Checks if target_sonos is a group member (x-rincon:...) and returns
+    (coordinator_device, position_info).
+    """
+    info = target_sonos.get_position_info()
+    if not info:
+        return target_sonos, info
+
+    track_uri = info.get("track_uri", "")
+    if track_uri.startswith("x-rincon:"):
+        rincon_part = track_uri.split(":", 1)[1].split("#", 1)[0]
+        rincon_id = "uuid:" + rincon_part
+        if rincon_id not in udn_map:
+            topo = target_sonos.get_zone_group_topology()
+            if topo:
+                udn_map.update(topo[0])
+        if rincon_id in udn_map:
+            coord = udn_map[rincon_id]
+            if coord.ip != target_sonos.ip:
+                print(f"Following Group Coordinator: {coord.ip}")
+                coord_info = coord.get_position_info()
+                return coord, coord_info
+
+    return target_sonos, info
+
+
+def subscribe_push(coordinator, local_ip, event_listener):
+    """Subscribes to AVTransport UPnP GENA push events on coordinator."""
+    if not local_ip:
+        return None, None
+    try:
+        if event_listener.sock is None:
+            event_listener.start()
+        callback_url = f"http://{local_ip}:{event_listener.port}/notify"
+        sid, timeout_sec = coordinator.subscribe_av_transport(callback_url, timeout_sec=GENA_TIMEOUT_SEC)
+        if sid:
+            renew_ms = max(60, timeout_sec - 300) * 1000
+            renew_at = time.ticks_add(time.ticks_ms(), renew_ms)
+            print(f"GENA Subscribed ({coordinator.ip}): {sid} (timeout={timeout_sec}s)")
+            return sid, renew_at
+    except Exception as e:
+        print(f"GENA setup error: {e}")
+    return None, None
+
+
+def main():
+    display = display_manager.DisplayManager()
+    Action = _get_action_class(display.platform)
+    input_mgr = display.create_input_manager()
+    event_listener = sonos_client.SonosEventListener(port=GENA_PORT)
+
+    display.show_text("Booting...")
+    local_ip = ensure_wifi(display, show_status=True)
+
+    current_brightness = display.brightness
+    art_cache = {}
+    art_cache_order = []
+
+    while True:
+        target_sonos, udn_map = discover_target_room(display)
+        local_ip = network_manager.get_ip()
+        active_coordinator = target_sonos
+
         last_art_uri = None
+        failed_art_uri = None
+        failed_art_retry_at = None
         sonos_fail_count = 0
-        
-        # Initialize state based on current playback
+        manual_sleep = False
+
+        # Initial playback check (following group coordinator if grouped)
         try:
-            initial_state = target_sonos.get_transport_info()
+            active_coordinator, _ = resolve_coordinator(target_sonos, udn_map)
+            initial_state = active_coordinator.get_transport_info()
         except Exception as e:
             print(f"Initial State Error: {e}")
             initial_state = "STOPPED"
-            
+
         print(f"Startup Music Status: {initial_state}")
-        display_is_on = (initial_state in ["PLAYING", "TRANSITIONING"])
+        display_is_on = initial_state in ("PLAYING", "TRANSITIONING")
         if not display_is_on:
             print("Music is not active. Sleeping display.")
             display.turn_off()
         else:
             print("Music is active. Keeping display on.")
-            display.turn_on(1.0) 
-        
-        # Timers for non-blocking loop
-        last_sonos_poll = time.ticks_ms()
-        sonos_poll_interval = 2000
-        wake_grace_until = 0
-        
-        # Brightness state
-        current_brightness = 1.0
+            display.turn_on(current_brightness)
 
-        print(f"Entering Main Loop for {config.ROOM_NAME}...")
+        # Subscribe to UPnP GENA push events on the active coordinator
+        sub_coord = active_coordinator
+        sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+        sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
+
+        sonos_poll_interval = 15000 if sub_sid else (2000 if display_is_on else 2500)
+        next_sonos_poll = time.ticks_ms()
+        force_poll = True
+        grace_until = None
+
+        print(f"Entering Main Loop for {config.ROOM_NAME} ({display.platform}, push={'ON' if sub_sid else 'OFF'})...")
         loop_count = 0
-    
+
         while True:
             try:
                 now = time.ticks_ms()
                 loop_count += 1
-                if loop_count % 100 == 0:
-                    print(".", end="") # Heartbeat
-                
-                # --- 1. Touch Handling (Fast Poll) ---
-                action = tm.poll()
-                
-                if action != Action.NONE:
-                    print(f"\nTouch Action: {action}")
-                    
-                    # Update grace period on any interaction
-                    wake_grace_until = now + 5000
-                    
-                    # If display is off, any touch wakes it (and potentially acts)
-                    if not display_is_on:
-                        print("Touch Wake Up")
-                        display.turn_on(current_brightness)
-                        display_is_on = True
-                        last_art_uri = None # Force refresh of art on wake
-                        # Reset timers to force immediate update
-                        last_sonos_poll = 0 
-                    
-                    # Handle gestures
-                    if action == Action.PLAY_PAUSE:
-                        try:
-                            state = target_sonos.get_transport_info()
-                            if state == "PLAYING":
-                                target_sonos.pause()
-                                wake_grace_until = 0 # Cancel grace if we intentionally paused
-                            else:
-                                target_sonos.play()
-                        except:
-                            target_sonos.play() # Default to play
-                            
-                    elif action == Action.NEXT:
-                        target_sonos.next()
-                    elif action == Action.PREV:
-                        target_sonos.previous()
-                    elif action == Action.VOLUME_UP:
-                        target_sonos.set_relative_volume(2) # +2%
-                    elif action == Action.VOLUME_DOWN:
-                        target_sonos.set_relative_volume(-2) # -2%
-                    elif action == Action.BRIGHT_UP:
-                        current_brightness = min(1.0, current_brightness + 0.1)
-                        display.set_backlight(current_brightness)
-                    elif action == Action.BRIGHT_DOWN:
-                        current_brightness = max(0.1, current_brightness - 0.1) # Min 10%
-                        display.set_backlight(current_brightness)
+                if loop_count % 500 == 0:
+                    gc.collect()
 
-                # --- 2. Sonos Polling (Slow Interval) ---
-                if time.ticks_diff(now, last_sonos_poll) > sonos_poll_interval:
-                    last_sonos_poll = now
-                    print(f"\nPolling Sonos... (Interval: {sonos_poll_interval}ms)")
-                    
+                # Expire wraparound-safe timers
+                if grace_until is not None and time.ticks_diff(grace_until, now) <= 0:
+                    grace_until = None
+                if failed_art_retry_at is not None and time.ticks_diff(failed_art_retry_at, now) <= 0:
+                    failed_art_retry_at = None
+                    failed_art_uri = None
+
+                # --- 0. UPnP GENA Push Check (Non-blocking) ---
+                event = event_listener.poll()
+                if event is not None:
+                    ev_state = event.get("transport_state")
+                    print(f"GENA push received (state={ev_state})")
+                    if ev_state in ("STOPPED", "PAUSED_PLAYBACK", "NO_MEDIA_PRESENT"):
+                        manual_sleep = False
+                        if grace_until is None and display_is_on:
+                            print(f"Instant sleep on GENA: {ev_state}")
+                            display.turn_off()
+                            display_is_on = False
+                    elif ev_state in ("PLAYING", "TRANSITIONING"):
+                        if not manual_sleep and not display_is_on:
+                            print(f"Instant wake on GENA: {ev_state}")
+                            display.turn_on(current_brightness)
+                            display_is_on = True
+                            last_art_uri = None
+                        force_poll = True
+                    else:
+                        force_poll = True
+
+                # Renew or retry GENA subscription as needed
+                if sub_sid is not None and sub_renew_at is not None:
+                    if time.ticks_diff(sub_renew_at, now) <= 0:
+                        new_sid, timeout_sec = sub_coord.renew_av_transport(sub_sid, timeout_sec=GENA_TIMEOUT_SEC)
+                        if new_sid:
+                            sub_renew_at = time.ticks_add(now, max(60, timeout_sec - 300) * 1000)
+                            print(f"GENA Renewed ({sub_coord.ip})")
+                        else:
+                            sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                            sub_coord = active_coordinator
+                            sub_retry_at = None if sub_sid else time.ticks_add(now, 60000)
+                elif sub_retry_at is not None and time.ticks_diff(sub_retry_at, now) <= 0:
+                    sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                    sub_coord = active_coordinator
+                    sub_retry_at = None if sub_sid else time.ticks_add(now, 60000)
+
+                # --- 1. Input Handling (Fast Poll) ---
+                action = input_mgr.poll()
+
+                if action != Action.NONE:
+                    print(f"\nInput Action: {action}")
+
+                    if action == Action.SLEEP:
+                        if display_is_on:
+                            display.turn_off()
+                            display_is_on = False
+                            manual_sleep = True
+                            grace_until = None
+                    else:
+                        manual_sleep = False
+                        grace_until = time.ticks_add(now, 5000)
+
+                        if not display_is_on:
+                            print("Input Wake Up")
+                            display.turn_on(current_brightness)
+                            display_is_on = True
+                            last_art_uri = None
+                            force_poll = True
+
+                        if action == Action.PLAY_PAUSE:
+                            state = active_coordinator.get_transport_info()
+                            if state == "PLAYING":
+                                active_coordinator.pause()
+                                grace_until = None
+                            elif state is not None:
+                                active_coordinator.play()
+                            next_sonos_poll = time.ticks_add(now, 350)
+                        elif action == Action.NEXT:
+                            active_coordinator.next()
+                            next_sonos_poll = time.ticks_add(now, 350)
+                        elif action == Action.PREV:
+                            active_coordinator.previous()
+                            next_sonos_poll = time.ticks_add(now, 350)
+                        elif action == Action.VOLUME_UP:
+                            target_sonos.set_relative_volume(2)
+                        elif action == Action.VOLUME_DOWN:
+                            target_sonos.set_relative_volume(-2)
+                        elif action == Action.BRIGHT_UP:
+                            current_brightness = min(1.0, current_brightness + 0.1)
+                            display.set_brightness(current_brightness)
+                        elif action == Action.BRIGHT_DOWN:
+                            current_brightness = max(0.1, current_brightness - 0.1)
+                            display.set_brightness(current_brightness)
+
+                # --- 2. Sonos Polling (Push-triggered or Fallback Interval) ---
+                if force_poll or time.ticks_diff(now, next_sonos_poll) >= 0:
+                    force_poll = False
+                    sonos_poll_interval = 10000 if sub_sid else (2000 if display_is_on else 2500)
+                    next_sonos_poll = time.ticks_add(now, sonos_poll_interval)
+
+                    if not network_manager.is_connected():
+                        print("WiFi disconnected mid-loop. Reconnecting...")
+                        event_listener.close()
+                        sub_sid = None
+                        sub_renew_at = None
+                        if display_is_on:
+                            display.turn_off()
+                            display_is_on = False
+                        local_ip = ensure_wifi(display, show_status=True)
+                        sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                        sub_coord = active_coordinator
+                        sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
+                        last_art_uri = None
+                        force_poll = True
+                        continue
+
                     try:
-                        # Check transport state
-                        transport_state = target_sonos.get_transport_info()
-                        print(f"Transport State: {transport_state}")
-                        
+                        # Follow group coordinator so transport state and metadata are accurate
+                        active_coordinator, pos_info = resolve_coordinator(target_sonos, udn_map)
+
+                        # If coordinator changed (grouped/ungrouped), move GENA subscription
+                        if active_coordinator.ip != sub_coord.ip:
+                            if sub_sid:
+                                sub_coord.unsubscribe_av_transport(sub_sid)
+                            sub_coord = active_coordinator
+                            sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                            sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
+
+                        transport_state = active_coordinator.get_transport_info()
+                        print(f"Transport State ({active_coordinator.ip}): {transport_state}")
+
                         if transport_state is None:
-                            # Communication failed
                             sonos_fail_count += 1
                             print(f"Sonos Polling Failed ({sonos_fail_count})")
-                            
-                            if sonos_fail_count > 5:
+                            if sonos_fail_count >= 5:
                                 print("Persistent Sonos failure. Triggering re-discovery...")
-                                display.show_text("Sonos Lost\nRe-discovering...")
-                                target_sonos = None
-                                break 
-                        else:
-                            sonos_fail_count = 0 # Reset on success
-                        
-                        # Determine if we should be active
-                        should_be_active = (transport_state in ["PLAYING", "TRANSITIONING"]) or (now < wake_grace_until)
-                        
+                                if sub_sid:
+                                    sub_coord.unsubscribe_av_transport(sub_sid)
+                                    sub_sid = None
+                                if display_is_on:
+                                    display.turn_off()
+                                    display_is_on = False
+                                break
+                            continue
+
+                        sonos_fail_count = 0
+                        is_playing = transport_state in ("PLAYING", "TRANSITIONING")
+                        in_grace = grace_until is not None
+
+                        if not is_playing:
+                            manual_sleep = False
+
+                        should_be_active = (is_playing and not manual_sleep) or in_grace
+
                         if not should_be_active:
                             if display_is_on:
                                 print(f"Music status: {transport_state}. Sleeping display.")
                                 display.turn_off()
                                 display_is_on = False
-                                
-                            # Slow down polling when inactive
-                            sonos_poll_interval = 5000 
                         else:
-                            # Music is playing or In Grace Period
-                            sonos_poll_interval = 2000
                             if not display_is_on:
                                 print(f"Music status: {transport_state}. Waking display.")
                                 display.turn_on(current_brightness)
                                 display_is_on = True
-                                last_art_uri = None # Force refresh
-                        
-                        # Update Art if display is on
-                        if display_is_on:
-                            # Use tracking for Group Coordinator
-                            current_sonos = target_sonos
-                            
-                            info = target_sonos.get_position_info()
-                            
-                            # Check if it's a group Rincon URI
-                            if info and 'track_uri' in info and "x-rincon:" in info['track_uri']:
-                                current_uri = info['track_uri']
-                                rincon_id = "uuid:" + current_uri.split(":")[1]
-                                if rincon_id in udn_map:
-                                    print(f"Following Group Coordinator: {udn_map[rincon_id].ip}")
-                                    current_sonos = udn_map[rincon_id]
-                                    info = current_sonos.get_position_info()
-                            
-                            if info:
-                                image_uri = info.get('album_art_uri')
-                                
-                                if image_uri and "x-rincon:" not in image_uri:
-                                    if image_uri != last_art_uri:
-                                        print(f"New Art Detected: {image_uri}")
-                                        jpeg_data = current_sonos.get_album_art_jpeg(image_uri)
-                                        if jpeg_data:
-                                            display.show_album_art(jpeg_data)
-                                            last_art_uri = image_uri
-                                        else:
-                                            display.show_text("Art Fetch Fail")
-                                else:
-                                    # Fallback to Text MetaData when no Album Art is present
-                                    stream_text = info.get('stream_content')
-                                    title_text = info.get('title')
-                                    artist_text = info.get('artist')
-                                    
-                                    display_text = ""
-                                    if stream_text:
-                                        display_text = stream_text
-                                    elif title_text:
-                                        display_text = title_text
-                                        if artist_text:
-                                            display_text += f"\n{artist_text}"
+                                last_art_uri = None
+
+                        if display_is_on and pos_info:
+                            image_uri = pos_info.get("album_art_uri")
+
+                            if image_uri and "x-rincon:" not in image_uri:
+                                if image_uri != last_art_uri and image_uri != failed_art_uri:
+                                    jpeg_data = art_cache.get(image_uri)
+                                    if jpeg_data is not None:
+                                        print(f"Art Cache Hit: {image_uri}")
+                                        from_cache = True
                                     else:
-                                        display_text = "Radio Playing"
-                                    
-                                    text_state_id = "txt:" + display_text
-                                    
-                                    if last_art_uri != text_state_id:
-                                        print(f"Displaying Text Fallback: {display_text}")
-                                        display.show_text(display_text, scale=2)
-                                        last_art_uri = text_state_id
+                                        print(f"New Art Detected: {image_uri}")
+                                        jpeg_data = active_coordinator.get_album_art_jpeg(
+                                            image_uri,
+                                            max_bytes=display.art_max_bytes,
+                                        )
+                                        from_cache = False
+
+                                    if jpeg_data:
+                                        ok = display.show_album_art(jpeg_data)
+                                        if ok:
+                                            last_art_uri = image_uri
+                                            failed_art_uri = None
+                                            if not from_cache and display.art_cache_size > 0:
+                                                art_cache[image_uri] = jpeg_data
+                                                art_cache_order.append(image_uri)
+                                                while len(art_cache_order) > display.art_cache_size:
+                                                    oldest = art_cache_order.pop(0)
+                                                    art_cache.pop(oldest, None)
+                                        else:
+                                            if from_cache:
+                                                art_cache.pop(image_uri, None)
+                                            failed_art_uri = image_uri
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
+                                        if not from_cache and display.art_cache_size == 0:
+                                            del jpeg_data
+                                        gc.collect()
+                                    else:
+                                        display.show_text("Art Fetch Fail")
+                                        failed_art_uri = image_uri
+                                        failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
                             else:
-                                print("No Metadata Info")
+                                stream_text = pos_info.get("stream_content")
+                                title_text = pos_info.get("title")
+                                artist_text = pos_info.get("artist")
+
+                                if stream_text:
+                                    display_text = stream_text
+                                elif title_text:
+                                    display_text = title_text
+                                    if artist_text:
+                                        display_text += f"\n{artist_text}"
+                                else:
+                                    display_text = "Radio Playing"
+
+                                text_state_id = "txt:" + display_text
+                                if last_art_uri != text_state_id:
+                                    print(f"Displaying Text Fallback: {display_text}")
+                                    display.show_text(display_text)
+                                    last_art_uri = text_state_id
+
                     except Exception as e:
                         print(f"\nSonos Update Error: {e}")
                         sonos_fail_count += 1
+                        if sonos_fail_count >= 5:
+                            print("Repeated Sonos errors. Triggering re-discovery...")
+                            if sub_sid:
+                                sub_coord.unsubscribe_av_transport(sub_sid)
+                                sub_sid = None
+                            if display_is_on:
+                                display.turn_off()
+                                display_is_on = False
+                            break
 
             except Exception as e:
                 print(f"Loop Error: {e}")
-                # Potential WiFi loss handling
-                try:
-                    import network
-                    wlan = network.WLAN(network.STA_IF)
-                    if not wlan.isconnected():
-                        print("WiFi Disconnected mid-loop! Attempting recovery...")
-                        display.show_text("WiFi Lost\nReconnecting...")
-                        try:
-                            network_manager.connect_wifi()
-                            last_art_uri = None 
-                            display.show_text("WiFi Recovered")
-                            time.sleep(1)
-                        except:
-                            print("WiFi Recovery Failed")
-                except:
-                    pass
-                
-            time.sleep(0.02) # 20ms Throttle for main loop (approx 50Hz)
+                gc.collect()
+                if not network_manager.is_connected():
+                    event_listener.close()
+                    sub_sid = None
+                    sub_renew_at = None
+                    if display_is_on:
+                        display.turn_off()
+                        display_is_on = False
+                    local_ip = ensure_wifi(display, show_status=True)
+                    sub_sid, sub_renew_at = subscribe_push(active_coordinator, local_ip, event_listener)
+                    sub_coord = active_coordinator
+                    sub_retry_at = None if sub_sid else time.ticks_add(time.ticks_ms(), 60000)
+                    last_art_uri = None
+                    force_poll = True
+
+            time.sleep_ms(20)
+
 
 if __name__ == "__main__":
     main()

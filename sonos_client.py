@@ -1,209 +1,260 @@
 import usocket as socket
-import ustruct as struct
 import time
 import ure as re
-import io
+import gc
 import ssl
 
+
+def _ticks_ms():
+    if hasattr(time, "ticks_ms"):
+        return time.ticks_ms()
+    return int(time.monotonic() * 1000)
+
+
+def _ticks_add(ticks, delta):
+    if hasattr(time, "ticks_add"):
+        return time.ticks_add(ticks, delta)
+    return ticks + delta
+
+
+def _ticks_diff(a, b):
+    if hasattr(time, "ticks_diff"):
+        return time.ticks_diff(a, b)
+    return a - b
+
+
+def _unescape_xml(text, passes=1):
+    if not text:
+        return text
+    for _ in range(passes):
+        text = (
+            text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", '"')
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+        )
+    return text
+
+
 class Response:
-    def __init__(self, status_code, content):
+    def __init__(self, status_code, content, headers=None):
         self.status_code = status_code
         self.content = content
+        self.headers = headers or {}
         self._text = None
-        
+
     @property
     def text(self):
         if self._text is None:
             try:
                 self._text = self.content.decode("utf-8")
-            except:
+            except Exception:
                 self._text = ""
         return self._text
-        
+
     def close(self):
         pass
 
-def http_request(method, url, data=None, headers=None):
-    try:
-        if "/" in url.replace("http://", "").replace("https://", ""):
-             # handle http://host/path and https://host/path
-             if url.startswith("http://"):
-                 proto, dummy, host, path = url.split("/", 3)
-             elif url.startswith("https://"):
-                 proto, dummy, host, path = url.split("/", 3)
-             else:
-                 # Should not happen if filtered below, but for safety
-                 if url.startswith("http"):
-                     # maybe no path?
-                     proto, dummy, host = url.split("/", 2)
-                     path = ""
-                 else:
-                     raise ValueError("Unsupported protocol")
-        else:
-             if url.startswith("http://"):
-                 proto, dummy, host = url.split("/", 2)
-             elif url.startswith("https://"):
-                 proto, dummy, host = url.split("/", 2)
-             else:
-                 raise ValueError("Unsupported protocol")
-             path = ""
-    except ValueError:
-        # Fallback simplistic parsing
-        if url.startswith("https://"):
-             proto = "https:"
-        else:
-             proto = "http:"
-        host = url
-        path = ""
-        
-    if proto not in ("http:", "https:"):
-        raise ValueError("Unsupported protocol: " + proto)
 
-    if ":" in host:
-        host, port_str = host.split(":", 1)
+def _parse_url(url):
+    if url.startswith("http://"):
+        proto = "http:"
+        rest = url[7:]
+    elif url.startswith("https://"):
+        proto = "https:"
+        rest = url[8:]
+    else:
+        raise ValueError("Unsupported protocol: " + url)
+
+    slash_idx = rest.find("/")
+    if slash_idx == -1:
+        host_port = rest
+        path = ""
+    else:
+        host_port = rest[:slash_idx]
+        path = rest[slash_idx + 1:]
+
+    if ":" in host_port:
+        host, port_str = host_port.split(":", 1)
         port = int(port_str)
     else:
-        if proto == "https:":
-            port = 443
-        else:
-            port = 80
+        host = host_port
+        port = 443 if proto == "https:" else 80
 
-    s = socket.socket()
-    s.settimeout(10.0) # Prevent infinite hangs
-    try:
-        ai = socket.getaddrinfo(host, port)
-        addr = ai[0][-1]
-        s.connect(addr)
-        if proto == "https:":
-            s = ssl.wrap_socket(s, server_hostname=host)
-    except Exception as e:
-        s.close()
-        print(f"HTTP Connect Error ({host}:{port}): {e}")
-        raise e
-    
-    s.write(b"%s /%s HTTP/1.1\r\n" % (method.encode(), path.encode()))
-    s.write(b"Host: %s\r\n" % host.encode())
-    
-    if headers:
-        for k, v in headers.items():
-            s.write(b"%s: %s\r\n" % (k.encode(), v.encode()))
-            
-    if data:
-        if isinstance(data, str):
-            data = data.encode()
-        s.write(b"Content-Length: %d\r\n" % len(data))
-    
-    s.write(b"\r\n")
-    if data:
-        s.write(data)
+    return proto, host, port, path
 
-    line = s.readline()
-    if not line:
-        s.close()
-        raise ValueError("No response")
-        
-    l = line.split(None, 2)
-    # Handle older HTTP versions or weird responses? Basic split should work: HTTP/1.1 200 OK
-    if len(l) < 2:
-         s.close()
-         raise ValueError("Invalid response: " + line.decode())
-    status = int(l[1])
-    
-    headers_resp = {}
-    chunked = False
-    content_length = -1
-    
-    while True:
-        line = s.readline()
-        if not line or line == b"\r\n":
-            break
-        parts = line.decode().split(":", 1)
-        if len(parts) == 2:
-            key, val = parts
-            headers_resp[key.lower()] = val.strip()
-        
-    if headers_resp.get("transfer-encoding", "").lower() == "chunked":
-        chunked = True
-    
-    if "content-length" in headers_resp:
-        content_length = int(headers_resp["content-length"])
-        
-    content = b""
-    try:
-        if chunked:
+
+def http_request(method, url, data=None, headers=None, timeout=6.0, max_bytes=524288, max_redirects=3):
+    current_url = url
+    for _ in range(max_redirects + 1):
+        proto, host, port, path = _parse_url(current_url)
+
+        if proto == "https:":
+            gc.collect()
+
+        s = socket.socket()
+        s.settimeout(timeout)
+        try:
+            ai = socket.getaddrinfo(host, port)
+            addr = ai[0][-1]
+            s.connect(addr)
+            if proto == "https:":
+                s = ssl.wrap_socket(s, server_hostname=host)
+
+            default_port = 443 if proto == "https:" else 80
+            host_header = host if port == default_port else f"{host}:{port}"
+
+            s.write(b"%s /%s HTTP/1.1\r\n" % (method.encode(), path.encode()))
+            s.write(b"Host: %s\r\n" % host_header.encode())
+            s.write(b"Connection: close\r\n")
+
+            if headers:
+                for k, v in headers.items():
+                    s.write(b"%s: %s\r\n" % (k.encode(), v.encode()))
+
+            if data is not None:
+                if isinstance(data, str):
+                    data_bytes = data.encode()
+                else:
+                    data_bytes = data
+                s.write(b"Content-Length: %d\r\n" % len(data_bytes))
+            else:
+                data_bytes = None
+
+            s.write(b"\r\n")
+            if data_bytes:
+                s.write(data_bytes)
+
+            line = s.readline()
+            if not line:
+                raise ValueError("No HTTP response")
+
+            parts = line.split(None, 2)
+            if len(parts) < 2:
+                raise ValueError("Invalid HTTP status line")
+            status = int(parts[1])
+
+            headers_resp = {}
             while True:
                 line = s.readline()
-                if not line: 
-                    break 
-                # Chunk size is hex
-                line_str = line.strip()
-                if not line_str:
-                     continue # empty line before chunk size?
-                chunk_size = int(line_str, 16)
-                if chunk_size == 0:
-                    s.readline() # Consume last CRLF and ending
+                if not line or line == b"\r\n" or line == b"\n":
                     break
-                # Read chunk data
-                data_read = 0
-                while data_read < chunk_size:
-                    chunk = s.read(chunk_size - data_read)
-                    if not chunk:
-                        break
-                    content += chunk
-                    data_read += len(chunk)
-                
-                s.readline() # Consume trailing CRLF
-        else:
-            if content_length >= 0:
-                data_read = 0
-                while data_read < content_length:
-                    chunk = s.read(content_length - data_read)
-                    if not chunk:
-                        break
-                    content += chunk
-                    data_read += len(chunk)
-            else:
-                # No content info, read until close
-                while True:
-                    chunk = s.read(1024)
-                    if not chunk:
-                        break
-                    content += chunk
-    except Exception as e:
-        print(f"Error reading content: {e}")
-    finally:
-        s.close()
+                try:
+                    decoded = line.decode("utf-8")
+                except Exception:
+                    continue
+                if ":" in decoded:
+                    key, val = decoded.split(":", 1)
+                    headers_resp[key.strip().lower()] = val.strip()
 
-    if content is None:
-        content = b""
-        
-    return Response(status, content)
+            # Handle redirects without downloading body
+            if status in (301, 302, 303, 307, 308) and "location" in headers_resp:
+                location = headers_resp["location"]
+                if location.startswith("http://") or location.startswith("https://"):
+                    current_url = location
+                elif location.startswith("/"):
+                    current_url = f"{proto}//{host_header}{location}"
+                else:
+                    current_url = f"{proto}//{host_header}/{location}"
+                continue
+
+            chunked = "chunked" in headers_resp.get("transfer-encoding", "").lower()
+            content_length = -1
+            if "content-length" in headers_resp:
+                try:
+                    content_length = int(headers_resp["content-length"])
+                except ValueError:
+                    content_length = -1
+
+            if content_length > max_bytes:
+                raise MemoryError(f"Response too large: {content_length} > {max_bytes}")
+
+            buf = bytearray()
+            if chunked:
+                while True:
+                    line = s.readline()
+                    if not line:
+                        raise OSError("Unexpected EOF in chunked stream")
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    # Strip optional chunk extensions (;key=val)
+                    semi = line_str.find(b";")
+                    if semi != -1:
+                        line_str = line_str[:semi]
+                    chunk_size = int(line_str, 16)
+                    if chunk_size == 0:
+                        s.readline()
+                        break
+                    if len(buf) + chunk_size > max_bytes:
+                        raise MemoryError("Chunked response exceeds max_bytes")
+                    remaining = chunk_size
+                    while remaining > 0:
+                        chunk = s.read(min(remaining, 8192))
+                        if not chunk:
+                            raise OSError("Truncated HTTP chunk")
+                        buf.extend(chunk)
+                        remaining -= len(chunk)
+                    s.readline()
+            elif content_length >= 0:
+                buf = bytearray(content_length)
+                mv = memoryview(buf)
+                offset = 0
+                while offset < content_length:
+                    chunk = s.read(min(content_length - offset, 8192))
+                    if not chunk:
+                        raise OSError("Truncated HTTP body")
+                    n = len(chunk)
+                    mv[offset : offset + n] = chunk
+                    offset += n
+                return Response(status, bytes(buf), headers_resp)
+            else:
+                while True:
+                    chunk = s.read(8192)
+                    if not chunk:
+                        break
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise MemoryError("HTTP response exceeds max_bytes")
+                    buf.extend(chunk)
+
+            return Response(status, bytes(buf), headers_resp)
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    raise ValueError("Too many HTTP redirects")
 
 
 class SonosDevice:
-    def __init__(self, ip, port=1400):
+    def __init__(self, ip, port=1400, room_name=None, udn=None, invisible=False):
         self.ip = ip
         self.port = port
-        self.room_name = None
-        self.udn = None
+        self.room_name = room_name
+        self.udn = udn
+        self.invisible = invisible
 
     def get_device_info(self):
         """Fetches device description to find room name and UDN (Rincon ID)."""
         url = f"http://{self.ip}:{self.port}/xml/device_description.xml"
         try:
-            response = http_request("GET", url)
+            response = http_request("GET", url, timeout=4.0, max_bytes=65536)
             if response.status_code == 200:
                 xml = response.text
-                # Simple regex for room name
                 room_match = re.search(r"<roomName>(.*?)</roomName>", xml)
                 if room_match:
-                    self.room_name = room_match.group(1)
-                
-                # Simple regex for UDN (uuid:RINCON_...)
+                    self.room_name = _unescape_xml(room_match.group(1), passes=1)
+
                 udn_match = re.search(r"<UDN>(uuid:.*?)</UDN>", xml)
                 if udn_match:
                     self.udn = udn_match.group(1)
-                    
+
+                inv_match = re.search(r"<invisible>(.*?)</invisible>", xml)
+                if inv_match and inv_match.group(1).strip() == "1":
+                    self.invisible = True
             response.close()
         except Exception as e:
             print(f"Error getting device info for {self.ip}: {e}")
@@ -215,174 +266,238 @@ class SonosDevice:
             self.get_device_info()
         return self.room_name
 
+    def get_zone_group_topology(self):
+        """
+        Queries ZoneGroupTopology#GetZoneGroupState on this speaker.
+        Returns (devices_by_udn, room_to_device, udn_to_coordinator_udn) or None on error.
+        """
+        endpoint = f"http://{self.ip}:{self.port}/ZoneGroupTopology/Control"
+        soap_action = '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"'
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:GetZoneGroupState xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1"/>'
+            "</s:Body></s:Envelope>"
+        )
+        headers = {
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
+        }
+        try:
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=5.0, max_bytes=131072)
+            if response.status_code != 200:
+                response.close()
+                return None
+            xml = _unescape_xml(response.text, passes=1)
+            response.close()
+        except Exception as e:
+            print(f"ZoneGroupTopology error ({self.ip}): {e}")
+            return None
+
+        devices_by_udn = {}
+        room_to_device = {}
+        udn_to_coord = {}
+
+        # Split by <ZoneGroup so we don't need complex regex backtracking
+        groups = xml.split("<ZoneGroup ")
+        for grp in groups[1:]:
+            coord_match = re.search(r'Coordinator="([^"]+)"', grp)
+            coord_udn = ("uuid:" + coord_match.group(1)) if coord_match else None
+
+            members = grp.split("<ZoneGroupMember ")
+            for m in members[1:]:
+                tag_end = m.find(">")
+                if tag_end != -1:
+                    m = m[:tag_end]
+
+                uuid_m = re.search(r'UUID="([^"]+)"', m)
+                loc_m = re.search(r'Location="http://([^:/]+):?(\d*)/', m)
+                name_m = re.search(r'ZoneName="([^"]+)"', m)
+                if not (uuid_m and loc_m and name_m):
+                    continue
+
+                udn = "uuid:" + uuid_m.group(1)
+                ip = loc_m.group(1)
+                port_str = loc_m.group(2)
+                port = int(port_str) if port_str else 1400
+                room = _unescape_xml(name_m.group(1), passes=1)
+                invisible = 'Invisible="1"' in m
+
+                dev = SonosDevice(ip, port=port, room_name=room, udn=udn, invisible=invisible)
+                devices_by_udn[udn] = dev
+                if coord_udn:
+                    udn_to_coord[udn] = coord_udn
+                if not invisible:
+                    # Prefer group coordinator if multiple visible entries share a room name
+                    if room not in room_to_device or udn == coord_udn:
+                        room_to_device[room] = dev
+
+        if not devices_by_udn:
+            return None
+        return devices_by_udn, room_to_device, udn_to_coord
+
     def get_position_info(self):
         """Fetches current track info using AVTransport service."""
         endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Control"
         soap_action = '"urn:schemas-upnp-org:service:AVTransport:1#GetPositionInfo"'
-        body = """<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-          <s:Body>
-            <u:GetPositionInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-              <InstanceID>0</InstanceID>
-            </u:GetPositionInfo>
-          </s:Body>
-        </s:Envelope>"""
-        
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:GetPositionInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            "<InstanceID>0</InstanceID>"
+            "</u:GetPositionInfo>"
+            "</s:Body></s:Envelope>"
+        )
         headers = {
-            'Content-Type': 'text/xml; charset="utf-8"',
-            'SOAPAction': soap_action
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
         }
-
         try:
-            response = http_request("POST", endpoint, data=body, headers=headers)
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=5.0, max_bytes=65536)
             if response.status_code == 200:
                 xml = response.text
                 response.close()
                 return self._parse_position_info(xml)
             response.close()
         except Exception as e:
-            # print(f"Error getting position info: {e}")
-            pass
+            print(f"GetPositionInfo error ({self.ip}): {e}")
         return None
 
     def _parse_position_info(self, xml):
         """Extracts TrackURI and TrackMetaData from response."""
         info = {}
-        
+
         track_uri_match = re.search(r"<TrackURI>(.*?)</TrackURI>", xml)
         if track_uri_match:
-            info['track_uri'] = track_uri_match.group(1).replace("&amp;", "&")
-            
+            info["track_uri"] = _unescape_xml(track_uri_match.group(1), passes=1)
+
         art_match = re.search(r"&lt;upnp:albumArtURI.*?&gt;(.*?)&lt;/upnp:albumArtURI&gt;", xml)
         if not art_match:
             art_match = re.search(r"<upnp:albumArtURI.*?>(.*?)</upnp:albumArtURI>", xml)
-            
         if art_match:
-            uri = art_match.group(1)
-            for _ in range(2):
-                uri = uri.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
-            info['album_art_uri'] = uri
-            
+            info["album_art_uri"] = _unescape_xml(art_match.group(1), passes=2)
+
         title_match = re.search(r"&lt;dc:title.*?&gt;(.*?)&lt;/dc:title&gt;", xml)
         if not title_match:
             title_match = re.search(r"<dc:title.*?>(.*?)</dc:title>", xml)
         if title_match:
-            title = title_match.group(1)
-            for _ in range(2):
-                title = title.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
-            info['title'] = title
+            info["title"] = _unescape_xml(title_match.group(1), passes=2)
 
         artist_match = re.search(r"&lt;dc:creator.*?&gt;(.*?)&lt;/dc:creator&gt;", xml)
         if not artist_match:
             artist_match = re.search(r"<dc:creator.*?>(.*?)</dc:creator>", xml)
         if artist_match:
-            artist = artist_match.group(1)
-            for _ in range(2):
-                artist = artist.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
-            info['artist'] = artist
+            info["artist"] = _unescape_xml(artist_match.group(1), passes=2)
 
         stream_match = re.search(r"&lt;r:streamContent.*?&gt;(.*?)&lt;/r:streamContent&gt;", xml)
         if not stream_match:
             stream_match = re.search(r"<r:streamContent.*?>(.*?)</r:streamContent>", xml)
         if stream_match:
-            stream = stream_match.group(1)
-            for _ in range(2):
-                stream = stream.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
-            info['stream_content'] = stream
-            
+            info["stream_content"] = _unescape_xml(stream_match.group(1), passes=2)
+
         return info
 
     def get_transport_info(self):
         """Fetches current transport status (PLAYING, STOPPED, PAUSED_PLAYBACK, etc)."""
         endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Control"
         soap_action = '"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo"'
-        body = """<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-          <s:Body>
-            <u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-              <InstanceID>0</InstanceID>
-            </u:GetTransportInfo>
-          </s:Body>
-        </s:Envelope>"""
-        
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            "<InstanceID>0</InstanceID>"
+            "</u:GetTransportInfo>"
+            "</s:Body></s:Envelope>"
+        )
         headers = {
-            'Content-Type': 'text/xml; charset="utf-8"',
-            'SOAPAction': soap_action
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
         }
-
         try:
-            response = http_request("POST", endpoint, data=body, headers=headers)
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=4.0, max_bytes=16384)
             if response.status_code == 200:
                 xml = response.text
                 response.close()
-                # Simple regex for CurrentTransportState
                 match = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", xml)
                 if match:
                     return match.group(1)
             response.close()
         except Exception as e:
-            # print(f"Error getting transport info: {e}")
-            pass
+            print(f"GetTransportInfo error ({self.ip}): {e}")
         return None
 
     def _send_av_cmd(self, action, params=None):
         """Helper to send basic AVTransport commands."""
         endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Control"
         soap_action = f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"'
-        
-        args = f"<InstanceID>0</InstanceID>"
+
+        args = "<InstanceID>0</InstanceID>"
         if action == "Play":
-             args += "<Speed>1</Speed>"
+            args += "<Speed>1</Speed>"
         if params:
-             args += params
-            
-        body = f"""<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-          <s:Body>
-            <u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-              {args}
-            </u:{action}>
-          </s:Body>
-        </s:Envelope>"""
-        
+            args += params
+
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            f'<u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            f"{args}"
+            f"</u:{action}>"
+            "</s:Body></s:Envelope>"
+        )
         headers = {
-            'Content-Type': 'text/xml; charset="utf-8"',
-            'SOAPAction': soap_action
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
         }
         try:
-            response = http_request("POST", endpoint, data=body, headers=headers)
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=4.0, max_bytes=16384)
+            ok = response.status_code == 200
             response.close()
+            return ok
         except Exception as e:
-            print(f"AV Cmd {action} error: {e}")
+            print(f"AV Cmd {action} error ({self.ip}): {e}")
+            return False
 
     def play(self):
-        self._send_av_cmd("Play")
+        return self._send_av_cmd("Play")
 
     def pause(self):
-        self._send_av_cmd("Pause")
+        return self._send_av_cmd("Pause")
 
     def next(self):
-        self._send_av_cmd("Next")
+        return self._send_av_cmd("Next")
 
     def previous(self):
-        self._send_av_cmd("Previous")
+        return self._send_av_cmd("Previous")
 
     def get_volume(self):
         endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/RenderingControl/Control"
         soap_action = '"urn:schemas-upnp-org:service:RenderingControl:1#GetVolume"'
-        body = """<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-          <s:Body>
-            <u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-              <InstanceID>0</InstanceID>
-              <Channel>Master</Channel>
-            </u:GetVolume>
-          </s:Body>
-        </s:Envelope>"""
-        
-        headers = { 'Content-Type': 'text/xml; charset="utf-8"', 'SOAPAction': soap_action }
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+            "<InstanceID>0</InstanceID>"
+            "<Channel>Master</Channel>"
+            "</u:GetVolume>"
+            "</s:Body></s:Envelope>"
+        )
+        headers = {
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
+        }
         try:
-            response = http_request("POST", endpoint, data=body, headers=headers)
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=4.0, max_bytes=16384)
             if response.status_code == 200:
                 xml = response.text
                 response.close()
@@ -391,28 +506,35 @@ class SonosDevice:
                     return int(match.group(1))
             response.close()
         except Exception as e:
-            print(f"GetVolume error: {e}")
+            print(f"GetVolume error ({self.ip}): {e}")
         return None
 
     def set_volume(self, volume):
         endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/RenderingControl/Control"
         soap_action = '"urn:schemas-upnp-org:service:RenderingControl:1#SetVolume"'
-        body = f"""<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-          <s:Body>
-            <u:SetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
-              <InstanceID>0</InstanceID>
-              <Channel>Master</Channel>
-              <DesiredVolume>{volume}</DesiredVolume>
-            </u:SetVolume>
-          </s:Body>
-        </s:Envelope>"""
-        
-        headers = { 'Content-Type': 'text/xml; charset="utf-8"', 'SOAPAction': soap_action }
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:SetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+            "<InstanceID>0</InstanceID>"
+            "<Channel>Master</Channel>"
+            f"<DesiredVolume>{volume}</DesiredVolume>"
+            "</u:SetVolume>"
+            "</s:Body></s:Envelope>"
+        )
+        headers = {
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
+        }
         try:
-            http_request("POST", endpoint, data=body, headers=headers).close()
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=4.0, max_bytes=16384)
+            response.close()
+            return True
         except Exception as e:
-            print(f"SetVolume error: {e}")
+            print(f"SetVolume error ({self.ip}): {e}")
+            return False
 
     def set_relative_volume(self, adjustment):
         vol = self.get_volume()
@@ -421,65 +543,260 @@ class SonosDevice:
             print(f"Vol: {vol} -> {new_vol}")
             self.set_volume(new_vol)
 
-    def get_album_art_jpeg(self, uri):
+    def get_album_art_jpeg(self, uri, max_bytes=524288):
         """Downloads album art as bytes."""
-        # URI is usually relative, e.g., /getaa?s=1&u=x-sonos-http%3a...
         if not uri.startswith("http"):
+            if not uri.startswith("/"):
+                uri = "/" + uri
             url = f"http://{self.ip}:{self.port}{uri}"
         else:
             url = uri
-            
+
         print(f"Fetching Art: {url}")
         try:
-            # We use stream to save memory if possible, but jpegdec might need full buffer
-            # On RP2350 (Presto) we have 8MB PSRAM, so buffering is fine.
-            response = http_request("GET", url)
-            if response.status_code == 200:
+            gc.collect()
+            response = http_request("GET", url, timeout=8.0, max_bytes=max_bytes)
+            if response.status_code == 200 and response.content:
                 data = response.content
                 response.close()
                 return data
+            print(f"Art HTTP status: {response.status_code}")
             response.close()
         except Exception as e:
             print(f"Error fetching album art: {e}")
         return None
 
+    def subscribe_av_transport(self, callback_url, timeout_sec=1800):
+        """Subscribes to AVTransport UPnP GENA push events. Returns (sid, timeout_sec) or (None, 0)."""
+        endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Event"
+        headers = {
+            "CALLBACK": f"<{callback_url}>",
+            "NT": "upnp:event",
+            "TIMEOUT": f"Second-{timeout_sec}",
+        }
+        try:
+            response = http_request("SUBSCRIBE", endpoint, headers=headers, timeout=4.0, max_bytes=4096)
+            if response.status_code == 200:
+                sid = response.headers.get("sid")
+                t_hdr = response.headers.get("timeout", f"Second-{timeout_sec}")
+                actual_timeout = timeout_sec
+                if "-" in t_hdr:
+                    try:
+                        actual_timeout = int(t_hdr.split("-", 1)[1])
+                    except ValueError:
+                        pass
+                response.close()
+                if sid:
+                    return sid, actual_timeout
+            response.close()
+        except Exception as e:
+            print(f"GENA Subscribe error ({self.ip}): {e}")
+        return None, 0
 
-def discover_devices(timeout=2):
-    """Sends SSDP discovery packet and returns list of SonosDevice IPs."""
+    def renew_av_transport(self, sid, timeout_sec=1800):
+        """Renews an existing AVTransport GENA subscription. Returns (sid, timeout_sec) or (None, 0)."""
+        endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Event"
+        headers = {
+            "SID": sid,
+            "TIMEOUT": f"Second-{timeout_sec}",
+        }
+        try:
+            response = http_request("SUBSCRIBE", endpoint, headers=headers, timeout=4.0, max_bytes=4096)
+            if response.status_code == 200:
+                t_hdr = response.headers.get("timeout", f"Second-{timeout_sec}")
+                actual_timeout = timeout_sec
+                if "-" in t_hdr:
+                    try:
+                        actual_timeout = int(t_hdr.split("-", 1)[1])
+                    except ValueError:
+                        pass
+                response.close()
+                return sid, actual_timeout
+            response.close()
+        except Exception as e:
+            print(f"GENA Renew error ({self.ip}): {e}")
+        return None, 0
+
+    def unsubscribe_av_transport(self, sid):
+        """Best-effort unsubscribe from AVTransport GENA events."""
+        if not sid:
+            return
+        endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Event"
+        headers = {"SID": sid}
+        try:
+            response = http_request("UNSUBSCRIBE", endpoint, headers=headers, timeout=2.0, max_bytes=2048)
+            response.close()
+        except Exception:
+            pass
+
+
+class SonosEventListener:
+    """Lightweight non-blocking HTTP server that receives UPnP GENA NOTIFY pushes."""
+
+    def __init__(self, port=1401):
+        self.port = port
+        self.sock = None
+
+    def start(self):
+        self.close()
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        except Exception:
+            pass
+        s.bind(("0.0.0.0", self.port))
+        s.listen(4)
+        s.settimeout(0)
+        self.sock = s
+
+    def poll(self):
+        """
+        Accepts any pending NOTIFY connections without blocking.
+        Returns None if no NOTIFY arrived, or a dict:
+        {"transport_state": <str or None>} when at least one NOTIFY was received.
+        """
+        if self.sock is None:
+            return None
+
+        notified = False
+        transport_state = None
+
+        for _ in range(4):
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                break
+
+            try:
+                conn.settimeout(1.0)
+                req_line = conn.readline()
+                if req_line and req_line.startswith(b"NOTIFY"):
+                    notified = True
+
+                content_length = 0
+                while True:
+                    line = conn.readline()
+                    if not line or line == b"\r\n" or line == b"\n":
+                        break
+                    low = line.lower()
+                    if low.startswith(b"content-length:"):
+                        try:
+                            content_length = int(line.split(b":", 1)[1].strip())
+                        except ValueError:
+                            pass
+
+                # Read body so we can extract TransportState immediately and avoid TCP RST
+                body_chunks = []
+                keep_body = notified and 0 < content_length <= 24576
+                remaining = min(content_length, 32768)
+                while remaining > 0:
+                    chunk = conn.read(min(remaining, 2048))
+                    if not chunk:
+                        break
+                    if keep_body:
+                        body_chunks.append(chunk)
+                    remaining -= len(chunk)
+
+                conn.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+                if keep_body and body_chunks:
+                    try:
+                        body_text = b"".join(body_chunks).decode("utf-8")
+                        idx = body_text.find("TransportState val=")
+                        if idx != -1:
+                            snippet = body_text[idx + 19 : idx + 64]
+                            if snippet.startswith("&quot;"):
+                                end = snippet.find("&quot;", 6)
+                                if end != -1:
+                                    transport_state = snippet[6:end]
+                            elif snippet.startswith('"'):
+                                end = snippet.find('"', 1)
+                                if end != -1:
+                                    transport_state = snippet[1:end]
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        if notified:
+            return {"transport_state": transport_state}
+        return None
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+
+def discover_devices(timeout=3):
+    """Sends SSDP discovery packets and returns a list of SonosDevice objects."""
     SSDP_ADDR = "239.255.255.250"
     SSDP_PORT = 1900
-    SSDP_MX = 1
+    SSDP_MX = 2
     SSDP_ST = "urn:schemas-upnp-org:device:ZonePlayer:1"
 
-    msg = \
-        'M-SEARCH * HTTP/1.1\r\n' \
-        f'HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n' \
-        'MAN: "ssdp:discover"\r\n' \
-        f'MX: {SSDP_MX}\r\n' \
-        f'ST: {SSDP_ST}\r\n' \
-        '\r\n'
+    msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        f"MX: {SSDP_MX}\r\n"
+        f"ST: {SSDP_ST}\r\n"
+        "\r\n"
+    ).encode()
 
-    devices = set()
+    found = {}  # ip -> port
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.settimeout(timeout)
-    
     try:
-        # Send multiple discovery packets for reliability
+        try:
+            s.bind(("0.0.0.0", 0))
+        except Exception:
+            pass
+
         for _ in range(3):
-            s.sendto(msg.encode(), (SSDP_ADDR, SSDP_PORT))
+            s.sendto(msg, (SSDP_ADDR, SSDP_PORT))
             time.sleep(0.1)
-            
-        start = time.time()
-        while time.time() - start < timeout:
+
+        deadline = _ticks_add(_ticks_ms(), int(timeout * 1000))
+        while True:
+            rem_ms = _ticks_diff(deadline, _ticks_ms())
+            if rem_ms <= 0:
+                break
+            s.settimeout(max(0.1, rem_ms / 1000.0))
             try:
                 data, addr = s.recvfrom(1024)
-                # print(f"SSDP Response from {addr[0]}") # Debug
-                devices.add(addr[0])
             except OSError:
-                break # Timeout
+                break
+
+            # Filter out non-Sonos UPnP responders (routers, TVs, Hue, etc.)
+            lower = data.lower()
+            if b"sonos" not in lower and b"zoneplayer" not in lower:
+                continue
+
+            ip = addr[0]
+            port = 1400
+            try:
+                text = data.decode("utf-8")
+                loc_match = re.search(r"(?i)location:\s*http://([^:/\r\n]+):(\d+)", text)
+                if loc_match:
+                    ip = loc_match.group(1)
+                    port = int(loc_match.group(2))
+            except Exception:
+                pass
+            found[ip] = port
     except Exception as e:
         print(f"Discovery Error: {e}")
     finally:
-        s.close()
-        
-    return [SonosDevice(ip) for ip in devices]
+        try:
+            s.close()
+        except Exception:
+            pass
+
+    return [SonosDevice(ip, port=port) for ip, port in found.items()]
