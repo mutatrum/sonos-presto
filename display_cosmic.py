@@ -694,6 +694,12 @@ class DisplayManager:
             del src_gfx
             gc.collect()
 
+            # jpegdec may leave the final partial-MCU row undecoded (all 0x0000) when h % div != 0
+            if h % div != 0 and sh > 1:
+                row_off = (sh - 1) * sw * 2
+                if not any(buf[row_off : row_off + sw * 2]):
+                    sh -= 1
+
             # Compact auto-cropped square IN PLACE inside buf (0 extra RAM!)
             cx0, cy0, cw, ch = _find_border_crop_rgb565(buf, sw, sh)
             if cw < sw or ch < sh:
