@@ -386,10 +386,30 @@ def main():
                                 last_art_uri = None
 
                         if display_is_on and pos_info:
-                            image_uri = pos_info.get("album_art_uri")
+                            raw_uri = pos_info.get("album_art_uri")
+                            art_displayed = False
+
+                            if not raw_uri and not pos_info.get("title") and not pos_info.get("stream_content"):
+                                if last_art_uri and not last_art_uri.startswith("txt:"):
+                                    # Keep previous album art on screen during brief radio interludes/gaps
+                                    art_displayed = True
+                                else:
+                                    media_info = active_coordinator.get_media_info()
+                                    if media_info:
+                                        raw_uri = media_info.get("album_art_uri")
+                                        if media_info.get("title") and not pos_info.get("title"):
+                                            pos_info["title"] = media_info.get("title")
+
+                            image_uri = (
+                                sonos_client.normalize_art_uri(raw_uri, allow_png=(display.platform == "presto"))
+                                if raw_uri
+                                else None
+                            )
 
                             if image_uri and "x-rincon:" not in image_uri:
-                                if image_uri != last_art_uri and image_uri != failed_art_uri:
+                                if image_uri == last_art_uri:
+                                    art_displayed = True
+                                elif image_uri != failed_art_uri:
                                     if display.stream_art_to_file:
                                         print(f"New Art Detected (file stream): {image_uri}")
                                         art_path = "/art.jpg"
@@ -402,6 +422,7 @@ def main():
                                             if ok:
                                                 last_art_uri = image_uri
                                                 failed_art_uri = None
+                                                art_displayed = True
                                             else:
                                                 failed_art_uri = image_uri
                                                 failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
@@ -426,6 +447,7 @@ def main():
                                             if ok:
                                                 last_art_uri = image_uri
                                                 failed_art_uri = None
+                                                art_displayed = True
                                                 if not from_cache and display.art_cache_size > 0:
                                                     art_cache[image_uri] = jpeg_data
                                                     art_cache_order.append(image_uri)
@@ -441,10 +463,10 @@ def main():
                                                 del jpeg_data
                                             gc.collect()
                                         else:
-                                            display.show_text("Art Fetch Fail")
                                             failed_art_uri = image_uri
-                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 30000)
-                            else:
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 15000)
+
+                            if not art_displayed:
                                 stream_text = pos_info.get("stream_content")
                                 title_text = pos_info.get("title")
                                 artist_text = pos_info.get("artist")

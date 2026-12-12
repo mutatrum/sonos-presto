@@ -1,6 +1,7 @@
 import gc
 import time
 import jpegdec
+import pngdec
 import micropython
 from presto import Presto
 from picographics import PicoGraphics, PEN_RGB565
@@ -151,14 +152,46 @@ class DisplayManager:
 
         self.presto.update()
 
-    def show_album_art(self, jpg_data):
-        if not jpg_data:
-            self.show_text("No Art Data")
+    def _show_png(self, png_data):
+        try:
+            p = pngdec.PNG(self.display)
+            p.open_RAM(png_data)
+            w = p.get_width()
+            h = p.get_height()
+            if w <= 0 or h <= 0:
+                return False
+            if w == self.width and h == self.height:
+                p.decode(0, 0)
+                self.presto.update()
+                return True
+            gc.collect()
+            buf = bytearray(w * h * 2)
+            src_gfx = PicoGraphics(width=w, height=h, pen_type=PEN_RGB565, buffer=buf)
+            p_src = pngdec.PNG(src_gfx)
+            p_src.open_RAM(png_data)
+            p_src.decode(0, 0)
+            scale_blit_viper(buf, self.presto.buffer, w, h, self.width, self.height)
+            self.presto.update()
+            del p_src
+            del src_gfx
+            del buf
+            gc.collect()
+            return True
+        except Exception as e:
+            print(f"Error displaying PNG: {e}")
             return False
 
+    def show_album_art(self, jpg_data):
+        if not jpg_data:
+            return False
+
+        if len(jpg_data) >= 8 and jpg_data[:8] == b"\x89PNG\r\n\x1a\n":
+            print(f"Displaying PNG, size: {len(jpg_data)} bytes")
+            return self._show_png(jpg_data)
+
         if is_progressive_jpeg(jpg_data):
-            print("Skipping update: Progressive JPEG unsupported. Keeping previous image.")
-            return True
+            print("Progressive JPEG unsupported; falling back to metadata text.")
+            return False
 
         print(f"Displaying JPG, size: {len(jpg_data)} bytes")
         try:
@@ -204,5 +237,4 @@ class DisplayManager:
             return True
         except Exception as e:
             print(f"Error displaying image: {e}")
-            self.show_text("Art Error")
             return False

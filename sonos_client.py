@@ -23,6 +23,52 @@ def _ticks_diff(a, b):
     return a - b
 
 
+def _url_unquote(s):
+    if "%" not in s:
+        return s
+    out = bytearray()
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "%" and i + 2 < n:
+            try:
+                out.append(int(s[i + 1 : i + 3], 16))
+                i += 3
+                continue
+            except ValueError:
+                pass
+        out.append(ord(s[i]))
+        i += 1
+    try:
+        return out.decode("utf-8")
+    except Exception:
+        return s
+
+
+def normalize_art_uri(uri, allow_png=False):
+    """
+    Unwraps embedded high-res baseline album art from Sonos Radio imgix URLs
+    (which otherwise serve 200px progressive JPEGs that jpegdec cannot decode).
+    If allow_png is True and an imgix URL has no embedded mark=, requests a 480px PNG.
+    """
+    if not uri:
+        return uri
+    if "imgix.net" in uri:
+        if "mark=" in uri:
+            idx = uri.find("mark=")
+            rest = uri[idx + 5 :]
+            amp = rest.find("&")
+            if amp != -1:
+                rest = rest[:amp]
+            unquoted = _url_unquote(rest)
+            if unquoted.startswith("http://") or unquoted.startswith("https://"):
+                return unquoted
+        elif allow_png:
+            base = uri.split("?", 1)[0]
+            return base + "?w=480&fm=png"
+    return uri
+
+
 def _unescape_xml(text, passes=1):
     if not text or "&" not in text:
         return text
@@ -436,6 +482,35 @@ class SonosDevice:
             response.close()
         except Exception as e:
             print(f"GetPositionInfo error ({self.ip}): {e}")
+        return None
+
+    def get_media_info(self):
+        """Fetches current media/station info (useful for radio streams when PositionInfo is empty)."""
+        endpoint = f"http://{self.ip}:{self.port}/MediaRenderer/AVTransport/Control"
+        soap_action = '"urn:schemas-upnp-org:service:AVTransport:1#GetMediaInfo"'
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+            "<s:Body>"
+            '<u:GetMediaInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            "<InstanceID>0</InstanceID>"
+            "</u:GetMediaInfo>"
+            "</s:Body></s:Envelope>"
+        )
+        headers = {
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": soap_action,
+        }
+        try:
+            response = http_request("POST", endpoint, data=body, headers=headers, timeout=4.0, max_bytes=32768)
+            if response.status_code == 200:
+                xml = response.text
+                response.close()
+                return self._parse_position_info(xml)
+            response.close()
+        except Exception as e:
+            print(f"GetMediaInfo error ({self.ip}): {e}")
         return None
 
     def _parse_position_info(self, xml):
