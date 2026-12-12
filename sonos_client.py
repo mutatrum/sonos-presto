@@ -24,17 +24,21 @@ def _ticks_diff(a, b):
 
 
 def _unescape_xml(text, passes=1):
-    if not text:
+    if not text or "&" not in text:
         return text
     for _ in range(passes):
-        text = (
-            text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", '"')
-            .replace("&apos;", "'")
-            .replace("&#39;", "'")
-            .replace("&amp;", "&")
-        )
+        if "&lt;" in text:
+            text = text.replace("&lt;", "<")
+        if "&gt;" in text:
+            text = text.replace("&gt;", ">")
+        if "&quot;" in text:
+            text = text.replace("&quot;", '"')
+        if "&apos;" in text:
+            text = text.replace("&apos;", "'")
+        if "&#39;" in text:
+            text = text.replace("&#39;", "'")
+        if "&amp;" in text:
+            text = text.replace("&amp;", "&")
     return text
 
 
@@ -312,6 +316,7 @@ class SonosDevice:
         """Fetches device description to find room name and UDN (Rincon ID)."""
         url = f"http://{self.ip}:{self.port}/xml/device_description.xml"
         try:
+            gc.collect()
             response = http_request("GET", url, timeout=4.0, max_bytes=65536)
             if response.status_code == 200:
                 xml = response.text
@@ -351,6 +356,7 @@ class SonosDevice:
             "SOAPAction": soap_action,
         }
         try:
+            gc.collect()
             response = http_request("POST", endpoint, data=body, headers=headers, timeout=5.0, max_bytes=131072)
             if response.status_code != 200:
                 response.close()
