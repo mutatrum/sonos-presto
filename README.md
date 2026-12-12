@@ -27,7 +27,7 @@ A lightweight, dependency-free Sonos album art display and controller for MicroP
 - **A**: Play / Pause
 - **B**: Previous Track
 - **C**: Next Track
-- **D**: Cycle render mode (`AUTO` / `AVG` / `MODE` / `NEAR` / `AMB`)
+- **D**: Cycle render mode (`AUTO` / `AVG` / `MODE` / `POP` / `NEAR` / `AMB`)
 - **Volume +/-**: Volume Up / Down
 - **Brightness +/-**: Display Brightness Up / Down
 - **Sleep**: Toggle manual display sleep

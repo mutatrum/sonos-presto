@@ -131,6 +131,148 @@ def dominant_downsample_rgb565(src_obj, dst_rgb_obj, w_src: int, h_src: int, w_d
 
 
 @micropython.viper
+def contrast_bucket_downsample_rgb565(src_obj, dst_rgb_obj, w_src: int, h_src: int, w_dst: int, h_dst: int):
+    """
+    If the 1-px expanded surrounding neighborhood mostly lands in one 9-bit color bucket,
+    picks the most frequent other (2nd) bucket inside the cell (if it has enough pixels
+    to rule out noise) so small features on a uniform background pop out.
+    """
+    src = ptr8(src_obj)
+    dst = ptr8(dst_rgb_obj)
+    out_idx = 0
+    for y in range(h_dst):
+        sy0 = (y * h_src) // h_dst
+        sy1 = ((y + 1) * h_src) // h_dst
+        if sy1 <= sy0:
+            sy1 = sy0 + 1
+        ny0 = sy0 - 1
+        if ny0 < 0:
+            ny0 = 0
+        ny1 = sy1 + 1
+        if ny1 > h_src:
+            ny1 = h_src
+
+        for x in range(w_dst):
+            sx0 = (x * w_src) // w_dst
+            sx1 = ((x + 1) * w_src) // w_dst
+            if sx1 <= sx0:
+                sx1 = sx0 + 1
+            nx0 = sx0 - 1
+            if nx0 < 0:
+                nx0 = 0
+            nx1 = sx1 + 1
+            if nx1 > w_src:
+                nx1 = w_src
+
+            # 1. Find dominant bucket in the cell (and cell pixel count)
+            cell_n = (sy1 - sy0) * (sx1 - sx0)
+            b1_cnt = -1
+            b1_key = -1
+            b1_r = 0
+            b1_g = 0
+            b1_b = 0
+
+            for sy in range(sy0, sy1):
+                row_off = sy * w_src
+                for sx in range(sx0, sx1):
+                    idx = (row_off + sx) << 1
+                    hi = src[idx]
+                    lo = src[idx + 1]
+                    key = ((hi >> 5) << 6) | ((hi & 0x07) << 3) | ((lo & 0x1F) >> 2)
+                    cnt = 0
+                    rs = 0
+                    gs = 0
+                    bs = 0
+                    for cy in range(sy0, sy1):
+                        crow = cy * w_src
+                        for cx in range(sx0, sx1):
+                            cidx = (crow + cx) << 1
+                            chi = src[cidx]
+                            clo = src[cidx + 1]
+                            if (((chi >> 5) << 6) | ((chi & 0x07) << 3) | ((clo & 0x1F) >> 2)) == key:
+                                cnt += 1
+                                rs += chi & 0xF8
+                                gs += ((chi & 0x07) << 5) | ((clo & 0xE0) >> 3)
+                                bs += (clo & 0x1F) << 3
+                    if cnt > b1_cnt:
+                        b1_cnt = cnt
+                        b1_key = key
+                        b1_r = rs // cnt
+                        b1_g = gs // cnt
+                        b1_b = bs // cnt
+
+            # 2. Check if the surrounding ring mostly lands in b1_key (>= 65%)
+            sur_n = 0
+            sur_match = 0
+            for ny in range(ny0, ny1):
+                nrow = ny * w_src
+                for nx in range(nx0, nx1):
+                    if ny >= sy0 and ny < sy1 and nx >= sx0 and nx < sx1:
+                        continue
+                    nidx = (nrow + nx) << 1
+                    nhi = src[nidx]
+                    nlo = src[nidx + 1]
+                    nkey = ((nhi >> 5) << 6) | ((nhi & 0x07) << 3) | ((nlo & 0x1F) >> 2)
+                    sur_n += 1
+                    if nkey == b1_key:
+                        sur_match += 1
+
+            out_r = b1_r
+            out_g = b1_g
+            out_b = b1_b
+
+            # 3. If surrounding is mostly one bucket, find the 2nd bucket in the cell
+            if sur_n > 0 and sur_match * 100 >= sur_n * 65:
+                b2_cnt = 0
+                b2_r = 0
+                b2_g = 0
+                b2_b = 0
+                for sy in range(sy0, sy1):
+                    row_off = sy * w_src
+                    for sx in range(sx0, sx1):
+                        idx = (row_off + sx) << 1
+                        hi = src[idx]
+                        lo = src[idx + 1]
+                        key = ((hi >> 5) << 6) | ((hi & 0x07) << 3) | ((lo & 0x1F) >> 2)
+                        if key == b1_key:
+                            continue
+                        cnt = 0
+                        rs = 0
+                        gs = 0
+                        bs = 0
+                        for cy in range(sy0, sy1):
+                            crow = cy * w_src
+                            for cx in range(sx0, sx1):
+                                cidx = (crow + cx) << 1
+                                chi = src[cidx]
+                                clo = src[cidx + 1]
+                                if (((chi >> 5) << 6) | ((chi & 0x07) << 3) | ((clo & 0x1F) >> 2)) == key:
+                                    cnt += 1
+                                    rs += chi & 0xF8
+                                    gs += ((chi & 0x07) << 5) | ((clo & 0xE0) >> 3)
+                                    bs += (clo & 0x1F) << 3
+                        if cnt > b2_cnt:
+                            b2_cnt = cnt
+                            b2_r = rs // cnt
+                            b2_g = gs // cnt
+                            b2_b = bs // cnt
+
+                # Noise filter: 2nd bucket must cover at least ~25% of the cell (>= 2 px for 6-9 px cells)
+                min_b2 = (cell_n + 3) >> 2
+                if min_b2 < 1:
+                    min_b2 = 1
+                if b2_cnt >= min_b2:
+                    out_r = b2_r
+                    out_g = b2_g
+                    out_b = b2_b
+
+            dst[out_idx] = out_r
+            dst[out_idx + 1] = out_g
+            dst[out_idx + 2] = out_b
+            out_idx += 3
+
+
+@micropython.viper
 def histogram_rgb565(src_obj, hist_obj, num_pixels: int):
     src = ptr8(src_obj)
     hist = ptr16(hist_obj)
@@ -369,7 +511,7 @@ class DisplayManager:
         self.brightness = 0.3
         self._is_on = True
 
-        self.render_modes = ("auto", "avg", "mode", "near", "amb")
+        self.render_modes = ("auto", "avg", "mode", "pop", "near", "amb")
         self.mode_idx = 0
         self._last_art_path = None
 
@@ -598,6 +740,8 @@ class DisplayManager:
                 box_downsample_rgb565(buf, dst_rgb, sw, sh, 32, 32)
             elif mode == "mode":
                 dominant_downsample_rgb565(buf, dst_rgb, sw, sh, 32, 32)
+            elif mode == "pop":
+                contrast_bucket_downsample_rgb565(buf, dst_rgb, sw, sh, 32, 32)
             elif mode == "near":
                 nearest_downsample_rgb565(buf, dst_rgb, sw, sh, 32, 32)
             elif mode == "amb":
