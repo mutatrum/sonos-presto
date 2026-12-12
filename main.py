@@ -160,10 +160,13 @@ def recover_wifi_and_push(display, active_coordinator, event_listener, display_i
 
 
 def main():
+    gc.collect()
     display = display_manager.DisplayManager()
+    gc.collect()
     Action = _get_action_class(display.platform)
     input_mgr = display.create_input_manager()
     event_listener = sonos_client.SonosEventListener(port=GENA_PORT)
+    gc.collect()
 
     display.show_text("Booting...")
     local_ip = ensure_wifi(display, show_status=True)
@@ -313,6 +316,8 @@ def main():
                             step = 0.05 if display.platform == "cosmic" else 0.1
                             display.adjust_brightness(-step)
                             current_brightness = display.brightness
+                        elif action == Action.MODE:
+                            display.cycle_render_mode()
 
                 # --- 2. Sonos Polling (Push-triggered or Fallback Interval) ---
                 if force_poll or time.ticks_diff(now, next_sonos_poll) >= 0:
@@ -483,6 +488,9 @@ def main():
                     sub_coord = active_coordinator
                     last_art_uri = None
                     force_poll = True
+
+            if display_is_on:
+                display.tick()
 
             time.sleep_ms(20)
 

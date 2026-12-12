@@ -12,6 +12,7 @@ class Action:
     BRIGHT_UP = 6
     BRIGHT_DOWN = 7
     SLEEP = 8
+    MODE = 9
 
 
 class ButtonManager:
@@ -28,6 +29,7 @@ class ButtonManager:
             "A": False,
             "B": False,
             "C": False,
+            "D": False,
             "SLEEP": False,
         }
 
@@ -63,6 +65,7 @@ class ButtonManager:
             ("A", CosmicUnicorn.SWITCH_A, Action.PLAY_PAUSE),
             ("B", CosmicUnicorn.SWITCH_B, Action.PREV),
             ("C", CosmicUnicorn.SWITCH_C, Action.NEXT),
+            ("D", CosmicUnicorn.SWITCH_D, Action.MODE),
             ("SLEEP", CosmicUnicorn.SWITCH_SLEEP, Action.SLEEP),
         )
         for key, switch, action in buttons:

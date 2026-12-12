@@ -11,6 +11,7 @@ class Action:
     BRIGHT_UP = 6
     BRIGHT_DOWN = 7
     SLEEP = 8
+    MODE = 9
 
 
 class TouchManager:
