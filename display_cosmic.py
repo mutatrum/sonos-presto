@@ -524,8 +524,8 @@ class DisplayManager:
         self._prev_rgb = bytearray(32 * 32 * 3)
         self._curr_rgb = bytearray(32 * 32 * 3)
         self._has_prev = False
-        self._fade_steps = 10
-        self._fade_step = 10
+        self._fade_steps = 20
+        self._fade_step = 20
         self._ambient_active = False
         self._ambient_colors = (0, 0, 0)
         self._ambient_phase = 0
@@ -669,7 +669,13 @@ class DisplayManager:
 
         if self._fade_step < self._fade_steps:
             self._fade_step += 1
-            alpha = (self._fade_step * 256) // self._fade_steps
+            if self._fade_step >= self._fade_steps:
+                alpha = 256
+            else:
+                # Cosine ease-in-out using existing 256-byte sine LUT (192=-pi/2 -> 0, 64=+pi/2 -> 255)
+                lut_idx = (((self._fade_step * 128) // self._fade_steps) - 64) & 255
+                alpha = self._sin_lut[lut_idx]
+            self._next_anim_ms = time.ticks_add(now, 30)
             self._blit_blend(self._prev_rgb, self._curr_rgb, alpha)
             return True
         elif self._ambient_active:

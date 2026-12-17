@@ -230,6 +230,8 @@ def main():
                 if failed_art_retry_at is not None and time.ticks_diff(failed_art_retry_at, now) <= 0:
                     failed_art_retry_at = None
                     failed_art_uri = None
+                    if display_is_on:
+                        force_poll = True
 
                 # --- 0. UPnP GENA Push Check (Non-blocking) ---
                 event = event_listener.poll()
@@ -426,10 +428,10 @@ def main():
                                                 art_displayed = True
                                             else:
                                                 failed_art_uri = image_uri
-                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
+                                                failed_art_retry_at = time.ticks_add(time.ticks_ms(), 3000)
                                         else:
                                             failed_art_uri = image_uri
-                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 3000)
                                     else:
                                         jpeg_data = art_cache.get(image_uri)
                                         if jpeg_data is not None:
@@ -465,7 +467,7 @@ def main():
                                             gc.collect()
                                         else:
                                             failed_art_uri = image_uri
-                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 15000)
+                                            failed_art_retry_at = time.ticks_add(time.ticks_ms(), 5000)
 
                             if art_displayed:
                                 text_fallback_since = None
@@ -480,7 +482,7 @@ def main():
                                     if text_fallback_since is None:
                                         text_fallback_since = now_fb
                                         continue
-                                    if time.ticks_diff(now_fb, text_fallback_since) < 4000:
+                                    if time.ticks_diff(now_fb, text_fallback_since) < 10000:
                                         continue
 
                                 stream_text = pos_info.get("stream_content")
