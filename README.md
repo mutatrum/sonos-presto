@@ -48,6 +48,6 @@ A lightweight, dependency-free Sonos album art display and controller for MicroP
    ```
 3. **Upload Files**: Copy the Python files to the root of the device using `mpremote` or Thonny:
    ```bash
-   mpremote fs cp config.py main.py network_manager.py sonos_client.py display_manager.py display_presto.py display_cosmic.py touch_manager.py button_manager.py :
+   mpremote fs cp config.py main.py network_manager.py sonos_client.py display_manager.py display_presto.py display_cosmic.py tiny_font.py touch_manager.py button_manager.py :
    ```
 4. **Run**: Reset the board; execution starts automatically from `main.py`.

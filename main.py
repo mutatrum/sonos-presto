@@ -183,6 +183,7 @@ def main():
         last_art_uri = None
         failed_art_uri = None
         failed_art_retry_at = None
+        text_fallback_since = None
         sonos_fail_count = 0
         manual_sleep = False
 
@@ -466,7 +467,22 @@ def main():
                                             failed_art_uri = image_uri
                                             failed_art_retry_at = time.ticks_add(time.ticks_ms(), 15000)
 
-                            if not art_displayed:
+                            if art_displayed:
+                                text_fallback_since = None
+                            else:
+                                # Keep previous album art briefly while Sonos populates the next track's cover
+                                has_cover = bool(last_art_uri and not last_art_uri.startswith("txt:"))
+                                now_fb = time.ticks_ms()
+                                if has_cover:
+                                    if transport_state == "TRANSITIONING":
+                                        text_fallback_since = now_fb
+                                        continue
+                                    if text_fallback_since is None:
+                                        text_fallback_since = now_fb
+                                        continue
+                                    if time.ticks_diff(now_fb, text_fallback_since) < 4000:
+                                        continue
+
                                 stream_text = pos_info.get("stream_content")
                                 title_text = pos_info.get("title")
                                 artist_text = pos_info.get("artist")
@@ -511,10 +527,9 @@ def main():
                     last_art_uri = None
                     force_poll = True
 
-            if display_is_on:
-                display.tick()
-
-            time.sleep_ms(20)
+            did_anim = display.tick() if display_is_on else False
+            if not did_anim:
+                time.sleep_ms(15)
 
 
 if __name__ == "__main__":

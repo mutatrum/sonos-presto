@@ -514,6 +514,7 @@ class DisplayManager:
         self.render_modes = ("auto", "avg", "mode", "pop", "near", "amb")
         self.mode_idx = 0
         self._last_art_path = None
+        self._pending_render_at = None
 
         self._sin_lut = bytes(
             int((math.sin(i * 2.0 * math.pi / 256.0) * 0.5 + 0.5) * 255 + 0.5)
@@ -549,9 +550,9 @@ class DisplayManager:
         mode = self.render_modes[self.mode_idx]
         print(f"Cosmic render mode -> {mode.upper()}")
         self.show_text(mode.upper())
-        time.sleep_ms(400)
+        # Defer decode/render so rapid Button D taps stay instant and never get dropped
         if self._last_art_path:
-            self.show_album_art_file(self._last_art_path)
+            self._pending_render_at = time.ticks_add(time.ticks_ms(), 450)
 
     def clear(self):
         self.display.set_pen(self.black)
@@ -572,6 +573,7 @@ class DisplayManager:
         self._ambient_active = False
         self._fade_step = self._fade_steps
         self._has_prev = False
+        self._pending_render_at = None
         self.cu.set_brightness(0.0)
         self.clear()
 
@@ -588,8 +590,12 @@ class DisplayManager:
         self.display.set_pen(self.black)
         self.display.clear()
         self.display.set_pen(self.white)
-        self.display.set_font("bitmap6")
-        self.display.text(text, 1, 1 + y_offset, self.width - 2, 1)
+        try:
+            import tiny_font
+            tiny_font.draw_text(self.display, text, 0, 1 + y_offset, self.width, self.height - 1)
+        except Exception:
+            self.display.set_font("bitmap6")
+            self.display.text(text, 1, 1 + y_offset, self.width - 2, 1)
         self.cu.update(self.display)
 
     def _pack_rgb(self, rgb):
@@ -641,24 +647,38 @@ class DisplayManager:
 
     def tick(self):
         if not self._is_on:
-            return
-        if self._fade_step >= self._fade_steps and not self._ambient_active:
-            return
+            return False
 
         now = time.ticks_ms()
+
+        # Execute deferred render after Button D mode cycling settles
+        if self._pending_render_at is not None:
+            if time.ticks_diff(now, self._pending_render_at) >= 0:
+                self._pending_render_at = None
+                if self._last_art_path:
+                    self.show_album_art_file(self._last_art_path)
+                    return True
+            return False
+
+        if self._fade_step >= self._fade_steps and not self._ambient_active:
+            return False
+
         if time.ticks_diff(now, self._next_anim_ms) < 0:
-            return
+            return False
         self._next_anim_ms = time.ticks_add(now, 45)
 
         if self._fade_step < self._fade_steps:
             self._fade_step += 1
             alpha = (self._fade_step * 256) // self._fade_steps
             self._blit_blend(self._prev_rgb, self._curr_rgb, alpha)
+            return True
         elif self._ambient_active:
             self._ambient_phase = (self._ambient_phase + 2) & 255
             c1, c2, c3 = self._ambient_colors
             render_ambient_plasma(self._curr_rgb, self._sin_lut, self._ambient_phase, c1, c2, c3)
             self._blit_rgb(self._curr_rgb)
+            return True
+        return False
 
     def _decode_and_blit_jpeg(self, open_fn, w, h):
         try:
@@ -795,6 +815,7 @@ class DisplayManager:
 
     def show_album_art_file(self, path):
         self._last_art_path = path
+        self._pending_render_at = None
         try:
             with open(path, "rb") as f:
                 header = f.read(4096)
